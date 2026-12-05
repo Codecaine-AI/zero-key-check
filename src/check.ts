@@ -3,10 +3,10 @@
  * build the empty child environment, and run the kind's check.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Data, Effect, Schema } from "effect"
 import { buildChildEnv, findNodes, type Host } from "./env.ts"
 import { OutputLog, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
@@ -216,9 +216,25 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
       scanRoot = join(root, "repo")
       const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", top, scanRoot])
       if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
+      if (subdir.startsWith("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
       workDir = join(scanRoot, subdir)
       if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
       if (!existsSync(workDir)) return yield* new CheckError({ reason: `${subdir} is not in the committed HEAD of ${top}` })
+      // Each part of the subdir must be a real directory in the clone, never a symlink, so the
+      // check cannot load config or run commands outside the fresh copy.
+      let at = scanRoot
+      for (const part of subdir.split(sep).filter((p) => p.length > 0)) {
+        at = join(at, part)
+        const stat = lstatSync(at)
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          return yield* new CheckError({ reason: `${subdir} is not a real directory in the committed HEAD of ${top}: ${relative(scanRoot, at)} is a symlink or a file` })
+        }
+      }
+      const real = realpathSync(workDir)
+      const realRoot = realpathSync(scanRoot)
+      if (real !== realRoot && !real.startsWith(realRoot + sep)) {
+        return yield* new CheckError({ reason: `${subdir} is not a real directory in the committed HEAD of ${top}: it resolves outside the clone` })
+      }
     }
 
     const config = yield* loadConfig(workDir)

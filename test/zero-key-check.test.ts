@@ -156,6 +156,24 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).not.toContain("git clone failed")
   })
 
+  test("a subdir that is a symlink in HEAD is refused: the check never runs outside the clone", async () => {
+    // HEAD holds packages/app as a symlink to a dir outside the repo. The working tree has a real dir there.
+    const outside = mkdtempSync(join(WORK, "outside-"))
+    cpSync(join(ROOT, "fixtures", "clean-lib"), outside, { recursive: true })
+    writeFileSync(join(outside, ".env"), "OPENAI_API_KEY=fixture\n")
+    const mono = mkdtempSync(join(WORK, "mono-link-"))
+    mkdirSync(join(mono, "packages"), { recursive: true })
+    symlinkSync(outside, join(mono, "packages", "app"))
+    git(mono, "init", "-q", "-b", "main")
+    git(mono, "add", "-A")
+    git(mono, "commit", "-q", "-m", "symlinked subdir")
+    rmSync(join(mono, "packages", "app"))
+    cpSync(join(ROOT, "fixtures", "clean-lib"), join(mono, "packages", "app"), { recursive: true })
+    const run = await runCli(join(mono, "packages", "app"))
+    expect(run.json.verdict).toBe("error")
+    expect(run.json.reason).toContain("not a real directory in the committed HEAD")
+  })
+
   test("central-no-failfast fails: with no keys it still runs at the end of the window", async () => {
     const run = await runCli(fixtureRepo("central-no-failfast"), "--central-window-ms", "1500")
     expect(run.json.verdict).toBe("fail")

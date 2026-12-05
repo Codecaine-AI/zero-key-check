@@ -1,0 +1,161 @@
+/**
+ * Child processes. Each command runs in its own process group, and the Scope that started it kills
+ * that whole group when it closes. The tool never signals a process it did not start.
+ */
+import { spawn } from "node:child_process"
+import { Data, Effect, Option, type Scope } from "effect"
+
+export class SpawnError extends Data.TaggedError("SpawnError")<{
+  readonly command: string
+  readonly cause: unknown
+}> {}
+
+/** The last lines a group of commands printed, stdout and stderr together. */
+export class OutputLog {
+  private readonly lines: Array<string> = []
+  private partial = ""
+  constructor(private readonly keep = 2000) {}
+  write(chunk: string): void {
+    const parts = (this.partial + chunk).split(/\r?\n/)
+    this.partial = parts.pop() ?? ""
+    for (const line of parts) this.push(line)
+  }
+  note(line: string): void {
+    this.flush()
+    this.push(line)
+  }
+  flush(): void {
+    if (this.partial) this.push(this.partial)
+    this.partial = ""
+  }
+  tail(count: number): ReadonlyArray<string> {
+    this.flush()
+    return this.lines.slice(-count)
+  }
+  text(): string {
+    this.flush()
+    return this.lines.join("\n")
+  }
+  private push(line: string): void {
+    this.lines.push(line)
+    if (this.lines.length > this.keep) this.lines.shift()
+  }
+}
+
+/** A started command. `exit` resolves with the exit code (128 + signal number for a signal). */
+export interface Running {
+  readonly command: string
+  readonly pid: number | undefined
+  readonly exit: Promise<number>
+}
+
+const SHELL_META = /[|&;<>()$`\\"'*?[\]#~{}=%\n]/
+
+/**
+ * `bun <x>` becomes `bun --no-env-file <x>`, so bun does not load the repo's .env files.
+ * Scripts that a package.json script starts can still load them. The fresh copy and the
+ * in-place .env refusal cover those.
+ */
+export const withNoEnvFile = (command: string): string =>
+  command.includes("--no-env-file") ? command : command.replace(/(^|[;&|]\s*)bun(?=\s|$)/g, "$1bun --no-env-file")
+
+/** The argv to spawn: the words directly when the command is plain words and the program resolves, else `/bin/sh -c`. */
+export const argvFor = (command: string, path: string, cwd: string): ReadonlyArray<string> => {
+  const words = command.trim().split(/\s+/)
+  const program = words[0] ? Bun.which(words[0], { PATH: path, cwd }) : null
+  if (!SHELL_META.test(command) && program) return [program, ...words.slice(1)]
+  return ["/bin/sh", "-c", command]
+}
+
+const SIGNALS: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 }
+
+const groupAlive = (pid: number): boolean => {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** SIGTERM the group this tool started, then SIGKILL whatever is left after 5 s. */
+const killGroup = async (running: Running): Promise<void> => {
+  const pid = running.pid
+  if (pid === undefined || !groupAlive(pid)) return
+  try {
+    process.kill(-pid, "SIGTERM")
+  } catch {
+    return
+  }
+  for (let waited = 0; waited < 5000 && groupAlive(pid); waited += 100) await Bun.sleep(100)
+  if (groupAlive(pid)) {
+    try {
+      process.kill(-pid, "SIGKILL")
+    } catch {
+      // The group ended between the check and the signal.
+    }
+  }
+}
+
+/** Start `command` in a new process group. Closing the Scope kills the group. */
+export const start = (
+  command: string,
+  cwd: string,
+  env: Readonly<Record<string, string>>,
+  log: OutputLog
+): Effect.Effect<Running, SpawnError, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.try({
+      try: (): Running => {
+        const resolved = withNoEnvFile(command)
+        const [program, ...args] = argvFor(resolved, env.PATH ?? "", cwd)
+        log.note(`$ ${resolved}`)
+        const child = spawn(program ?? "/bin/sh", args, { cwd, env: { ...env }, detached: true, stdio: ["ignore", "pipe", "pipe"] })
+        child.stdout?.setEncoding("utf8").on("data", (chunk: string) => log.write(chunk))
+        child.stderr?.setEncoding("utf8").on("data", (chunk: string) => log.write(chunk))
+        const exit = new Promise<number>((resolve) => {
+          child.on("error", (error) => {
+            log.note(`spawn failed: ${error.message}`)
+            resolve(127)
+          })
+          child.on("close", (code, signal) => resolve(code ?? 128 + (signal ? SIGNALS[signal] ?? 0 : 0)))
+        })
+        return { command: resolved, pid: child.pid, exit }
+      },
+      catch: (cause) => new SpawnError({ command, cause })
+    }),
+    (running) => Effect.promise(() => killGroup(running))
+  )
+
+export interface StepResult {
+  readonly command: string
+  /** The exit code, or null when the step ran out of time and was killed. */
+  readonly exitCode: number | null
+  readonly durationMs: number
+}
+
+/** Run `command` to its end, or until `timeoutMs`. The group is killed either way. */
+export const runStep = (
+  command: string,
+  cwd: string,
+  env: Readonly<Record<string, string>>,
+  log: OutputLog,
+  timeoutMs: number
+): Effect.Effect<StepResult, SpawnError> =>
+  Effect.scoped(
+    Effect.gen(function*() {
+      const started = Date.now()
+      const running = yield* start(command, cwd, env, log)
+      const code = yield* Effect.promise(() => running.exit).pipe(Effect.timeoutOption(timeoutMs))
+      if (Option.isNone(code)) log.note(`timed out after ${Math.round(timeoutMs / 1000)} s`)
+      return { command: running.command, exitCode: Option.getOrNull(code), durationMs: Date.now() - started }
+    })
+  )
+
+/** The HTTP status that `url` answers with, or undefined when nothing answers within 2 s. */
+export const probe = (url: string): Effect.Effect<number | undefined> =>
+  Effect.tryPromise(() => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(2000) })).pipe(
+    Effect.tap((response) => Effect.promise(() => response.body?.cancel() ?? Promise.resolve())),
+    Effect.map((response) => response.status),
+    Effect.orElseSucceed(() => undefined)
+  )

@@ -139,7 +139,10 @@ const deleteEnvEntries = (workDir: string, when: string, notes: Array<string>) =
 /** A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. */
 const tempRoot = Effect.acquireRelease(
   Effect.promise(async () => {
-    const root = await mkdtemp(join(realpathSync(tmpdir()), "zero-key-"))
+    // A short root under /tmp: macOS caps Unix socket paths at 104 bytes, and the name avoids
+    // words such as "key" that tests can match in a path.
+    const base = process.platform === "win32" ? tmpdir() : "/tmp"
+    const root = await mkdtemp(join(realpathSync(base), "zkc-"))
     await mkdir(join(root, "home"))
     await mkdir(join(root, "tmp"))
     return root

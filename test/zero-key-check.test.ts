@@ -219,7 +219,7 @@ test("the child gets only the allowed env names and a fresh, empty, temp HOME th
   const extra = probe.names.filter((name) => !(ALLOWED_ENV_NAMES as ReadonlyArray<string>).includes(name))
   expect(extra).toEqual([])
   expect(probe.names).toEqual(expect.arrayContaining(["PATH", "HOME", "TMPDIR", "CI"]))
-  expect(probe.home.startsWith(realpathSync(tmpdir()))).toBe(true)
+  expect(probe.home.startsWith(join(realpathSync("/tmp"), "zkc-"))).toBe(true)
   expect(probe.home).not.toBe(homedir())
   expect(probe.homeEntries).toEqual([])
   expect(existsSync(probe.home)).toBe(false)

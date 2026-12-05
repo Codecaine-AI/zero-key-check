@@ -142,16 +142,17 @@ describe("verdicts by kind, fresh-copy mode", () => {
   })
 
   test.each([
-    ["clean-lib", "pass"],
-    ["key-lib", "fail"]
-  ])("fresh copy of a monorepo subdir: packages/%s -> %s", async (fixture, verdict) => {
+    ["packages/clean-lib", "clean-lib", "pass"],
+    ["packages/key-lib", "key-lib", "fail"],
+    ["..tools/clean-lib", "clean-lib", "pass"]
+  ])("fresh copy of a monorepo subdir: %s -> %s", async (subdir, fixture, verdict) => {
     const mono = mkdtempSync(join(WORK, "mono-"))
-    cpSync(join(ROOT, "fixtures", fixture), join(mono, "packages", fixture), { recursive: true })
+    cpSync(join(ROOT, "fixtures", fixture), join(mono, subdir), { recursive: true })
     writeFileSync(join(mono, "README.md"), "monorepo\n")
     git(mono, "init", "-q", "-b", "main")
     git(mono, "add", "-A")
     git(mono, "commit", "-q", "-m", "monorepo")
-    const run = await runCli(join(mono, "packages", fixture))
+    const run = await runCli(join(mono, subdir))
     expect(run.json.verdict).toBe(verdict)
     expect(run.json.reason).not.toContain("git clone failed")
   })

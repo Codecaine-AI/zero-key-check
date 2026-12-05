@@ -216,7 +216,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
       scanRoot = join(root, "repo")
       const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", top, scanRoot])
       if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
-      if (subdir.startsWith("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
+      if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
       workDir = join(scanRoot, subdir)
       if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
       if (!existsSync(workDir)) return yield* new CheckError({ reason: `${subdir} is not in the committed HEAD of ${top}` })

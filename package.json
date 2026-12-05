@@ -1,0 +1,21 @@
+{
+  "name": "zero-key-check",
+  "version": "1.0.0",
+  "description": "Run a repo with an empty env and no HOME secrets, and check it by repo kind.",
+  "type": "module",
+  "bin": {
+    "zero-key-check": "src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.1.6",
+    "effect": "4.1.6"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "7.0.2"
+  }
+}

@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Run a repo with an empty env and no HOME secrets, and check it by repo kind.",
   "type": "module",
+  "license": "MIT",
   "bin": {
     "zero-key-check": "src/cli.ts"
   },

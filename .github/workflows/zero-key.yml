@@ -1,0 +1,29 @@
+# Reusable workflow: a caller repo in any org runs its own zero-key check with one `uses:` line.
+name: zero-key
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: The repo to check, relative to the checkout.
+        type: string
+        required: false
+        default: .
+      kind:
+        description: app, library-cli, central-service or no-code. Empty means read zero-key.json.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  zero-key:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Codecaine-AI/zero-key-check@v1
+        with:
+          path: ${{ inputs.path }}
+          kind: ${{ inputs.kind }}

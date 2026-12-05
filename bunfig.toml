@@ -1,0 +1,3 @@
+[test]
+# Fixture repos hold their own tests (some fail on purpose), so this repo runs only test/.
+root = "test"

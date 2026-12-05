@@ -1,0 +1,1 @@
+{ "name": "key-app", "private": true, "type": "module", "scripts": { "dev": "bun server.ts" } }

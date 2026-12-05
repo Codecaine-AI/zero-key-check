@@ -13,15 +13,17 @@ The child process gets only these variables:
 - `PLAYWRIGHT_BROWSERS_PATH`, `RUSTUP_HOME` and `CARGO_HOME`, set to the real toolchain dirs when they exist.
 
 By default the check clones the repo's HEAD into a temp dir (`git clone --local --no-hardlinks`), runs the install command, then runs the kind's check.
-The clone never sees untracked files, so a local `.env` cannot help the repo pass.
+The clone never sees untracked files. The check also deletes every `.env*` file in the clone before install, and lists the deleted names (never the values).
+The kind and commands come from the committed `zero-key.json` in the clone, not from uncommitted edits.
 `bun` commands run with `--no-env-file`.
+Git commands that the check starts get the same empty environment, with fsmonitor and hooks off.
 
 | Kind | Runs | Passes when |
 |---|---|---|
 | `app` | install, then dev | the health URL answers HTTP 200 within the timeout (default 60 s) |
 | `app` with `desktop: true` | install, then test | the test command exits 0. The app is never started |
 | `library-cli` | install, then test | the test command exits 0 |
-| `central-service` | install, then dev | it exits non-zero within 30 s and its output names a `requiredKeys` entry (or any `*KEY`, `*TOKEN` or `*SECRET` name) |
+| `central-service` | install, then dev | it exits non-zero within 30 s and its own output names a `requiredKeys` entry (or any `*KEY`, `*TOKEN` or `*SECRET` name) |
 | `no-code` | nothing | always, with a note |
 
 Safety rules:
@@ -48,6 +50,7 @@ Put a `zero-key.json` at the repo root. Only `kind` is required.
 
 Defaults: install `bun install`, dev `bun dev`, test `bun test`, health timeout 60 s.
 With more than one `dev` command, the last one is the long-running one.
+An empty list for a step that the kind runs (for example `"test": []` on a library) is a config error.
 `--kind` on the command line overrides `kind` in the file.
 
 ## Local use
@@ -56,7 +59,7 @@ With more than one `dev` command, the last one is the long-running one.
 bun install
 bun src/cli.ts ../my-repo                    # fresh copy, kind from zero-key.json
 bun src/cli.ts ../my-repo --kind library-cli # kind from the flag
-bun src/cli.ts ../my-repo --in-place         # no clone and no install; refuses untracked .env* files
+bun src/cli.ts ../my-repo --in-place         # no clone and no install; refuses any .env* file or symlink
 bun src/cli.ts --audit audit.json            # rows: [{ "repo": "codebases/x/y", "kind": "app" }], relative to ~/workspace
 bun src/cli.ts ../my-repo --json             # machine-readable result
 ```

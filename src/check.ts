@@ -3,7 +3,7 @@
  * build the empty child environment, and run the kind's check.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
@@ -58,13 +58,13 @@ const KEY_NAME = /\b[A-Z][A-Z0-9_]*(KEY|TOKEN|SECRET)\b/
 
 const TAIL = 30
 
-/** `zero-key.json` at the repo root, decoded; undefined when there is none. */
-export const loadConfig = (repoDir: string): Effect.Effect<ZeroKeyConfig | undefined, CheckError> => {
-  const file = join(repoDir, "zero-key.json")
+/** `zero-key.json` at the root of `dir`, decoded; undefined when there is none. */
+export const loadConfig = (dir: string): Effect.Effect<ZeroKeyConfig | undefined, CheckError> => {
+  const file = join(dir, "zero-key.json")
   if (!existsSync(file)) return Effect.succeed(undefined)
-  return Effect.try({ try: () => readFileSync(file, "utf8"), catch: (cause) => new CheckError({ reason: `cannot read ${file}: ${String(cause)}` }) }).pipe(
+  return Effect.try({ try: () => readFileSync(file, "utf8"), catch: (cause) => new CheckError({ reason: `cannot read zero-key.json: ${String(cause)}` }) }).pipe(
     Effect.flatMap((text) => Schema.decodeUnknownEffect(ZeroKeyConfigJson)(text)),
-    Effect.mapError((error) => error instanceof CheckError ? error : new CheckError({ reason: `invalid ${file}: ${error.message}` }))
+    Effect.mapError((error) => error instanceof CheckError ? error : new CheckError({ reason: `invalid zero-key.json: ${error.message}` }))
   )
 }
 
@@ -74,28 +74,40 @@ const missingKind = (repoDir: string) =>
       `for example {"kind":"library-cli"} or {"kind":"app","health":{"url":"http://localhost:5173"}}`
   })
 
-const git = (cwd: string, args: ReadonlyArray<string>, env?: Readonly<Record<string, string>>) =>
-  spawnSync("git", [...args], { cwd, encoding: "utf8", ...(env ? { env: { ...env } } : {}) })
+/**
+ * Git as the check runs it: with only PATH, the throwaway HOME and TMPDIR, no global or system
+ * config, and no fsmonitor or hooks, so nothing in the repo's git config sees the caller's env.
+ */
+const gitRunner = (env: Readonly<Record<string, string>>) => {
+  const gitEnv = {
+    PATH: env.PATH ?? "",
+    HOME: env.HOME ?? "",
+    TMPDIR: env.TMPDIR ?? "",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null"
+  }
+  return (cwd: string, args: ReadonlyArray<string>) =>
+    spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv })
+}
 
-const isGitRepo = (dir: string) => git(dir, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() === "true"
+const SKIP_DIRS = new Set([".git", "node_modules"])
 
-const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "target", "dist", "build", ".next", ".turbo", ".cache"])
-
-/** Every `.env*` file under `dir` that git does not track. In a non-git dir, every `.env*` file. */
-export const untrackedEnvFiles = (dir: string): ReadonlyArray<string> => {
+/** Every `.env*` entry under `dir` that is not a directory: files and symlinks, tracked or not. */
+export const envEntries = (dir: string): ReadonlyArray<string> => {
   const found: Array<string> = []
   const walk = (current: string, depth: number) => {
-    if (depth > 8) return
+    if (depth > 20) return
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       const full = join(current, entry.name)
-      if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) walk(full, depth + 1)
-      else if (entry.isFile() && entry.name.startsWith(".env")) found.push(relative(dir, full))
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) walk(full, depth + 1)
+      } else if (entry.name.startsWith(".env")) {
+        found.push(relative(dir, full))
+      }
     }
   }
   walk(dir, 0)
-  if (found.length === 0 || !isGitRepo(dir)) return found
-  const tracked = new Set(git(dir, ["ls-files", "-z", "--", ...found]).stdout.split("\0").filter(Boolean))
-  return found.filter((file) => !tracked.has(file))
+  return found.sort()
 }
 
 /** A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. */
@@ -114,6 +126,31 @@ const failIfNonZero = (step: StepResult, what: string) =>
     ? Effect.void
     : Effect.fail(new Verdict_({ verdict: "fail", reason: step.exitCode === null ? `${what} \`${step.command}\` timed out` : `${what} \`${step.command}\` exited ${step.exitCode}` }))
 
+type Step = "install" | "dev" | "test"
+
+/** The command lists this kind runs, from zero-key.json or the defaults. A list the kind needs may not be empty. */
+const commandsFor = (kind: Kind, config: ZeroKeyConfig | undefined, inPlace: boolean) =>
+  Effect.gen(function*() {
+    const desktop = kind === "app" && config?.desktop === true
+    const needed: Array<Step> = inPlace ? [] : ["install"]
+    if (kind === "library-cli" || desktop) needed.push("test")
+    else if (kind === "app" || kind === "central-service") needed.push("dev")
+    const lists: Record<Step, ReadonlyArray<string>> = {
+      install: config?.install ?? DEFAULTS.install,
+      dev: config?.dev ?? DEFAULTS.dev,
+      test: config?.test ?? DEFAULTS.test
+    }
+    for (const step of needed) {
+      if (lists[step].length === 0) {
+        return yield* new CheckError({ reason: `"${step}" in zero-key.json is empty. Kind ${kind}${desktop ? " (desktop)" : ""} needs at least one ${step} command` })
+      }
+    }
+    return { ...lists, desktop }
+  })
+
+/** Output lines that a runner echoes as `$ <command>`. They are command text, not what the service said. */
+const withoutEchoes = (text: string) => text.split("\n").filter((line) => !line.startsWith("$ ")).join("\n")
+
 /** Check one repo. Never fails: every problem becomes a result with verdict `fail` or `error`. */
 export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<CheckResult> => {
   const startedAt = Date.now()
@@ -123,7 +160,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
   const notes: Array<string> = []
   const steps: Array<StepResult> = []
   const log = new OutputLog()
-  let kind: Kind | null = null
+  let kind: Kind | null = options.kind ?? null
 
   const result = (verdict: Verdict, reason: string): CheckResult => ({
     repo: label,
@@ -137,46 +174,62 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     durationMs: Date.now() - startedAt
   })
 
+  const noCode = () => {
+    notes.push("no-code: nothing to run")
+    return result("pass", "no-code repo, nothing to run")
+  }
+
   const program = Effect.gen(function*() {
     if (!existsSync(repoDir) || !statSync(repoDir).isDirectory()) return yield* new CheckError({ reason: `${repoDir} is not a directory` })
-    const config = yield* loadConfig(repoDir)
-    const chosen = options.kind ?? config?.kind
-    if (!chosen) return yield* missingKind(repoDir)
-    kind = chosen
-    if (chosen === "no-code") {
-      notes.push("no-code: nothing to run")
-      return result("pass", "no-code repo, nothing to run")
-    }
-
-    const health = config?.health
-    const desktop = chosen === "app" && config?.desktop === true
-    if (chosen === "app" && !desktop && !health) {
-      return yield* new CheckError({ reason: `kind app needs a health URL. Add "health": {"url": "http://localhost:<port>"} to ${join(repoDir, "zero-key.json")}` })
-    }
-    const busy = health ? yield* probe(health.url) : undefined
-    if (health && busy !== undefined && chosen !== "library-cli" && !desktop) {
-      return result("port-busy", `${health.url} already answers (HTTP ${busy}); not started, because something else serves it`)
-    }
+    if (options.kind === "no-code") return noCode()
 
     const root = yield* tempRoot
     const child = buildChildEnv(host, join(root, "home"), join(root, "tmp"), findNodes(host))
     notes.push(...child.notes)
     const env = child.env
+    const git = gitRunner(env)
 
+    // In place, the working tree is the source. In a fresh copy, only the cloned HEAD is.
     let workDir = repoDir
-    if (options.inPlace) {
-      const leaks = untrackedEnvFiles(repoDir)
-      if (leaks.length > 0) {
-        return result("fail", `untracked env files in the repo: ${leaks.join(", ")}. Run without --in-place, or move them out`)
+    if (!options.inPlace) {
+      if (git(repoDir, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() !== "true") {
+        return yield* new CheckError({ reason: `${repoDir} is not a git repo. Commit it, or pass --in-place` })
       }
-      notes.push("in-place: no clone and no install")
-    } else {
-      if (!isGitRepo(repoDir)) return yield* new CheckError({ reason: `${repoDir} is not a git repo. Commit it, or pass --in-place` })
       if (git(repoDir, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes are not in the fresh copy")
       workDir = join(root, "repo")
-      const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", repoDir, workDir], env)
+      const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", repoDir, workDir])
       if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
-      for (const command of config?.install ?? DEFAULTS.install) {
+    }
+
+    const config = yield* loadConfig(workDir)
+    const chosen = options.kind ?? config?.kind
+    if (!chosen) return yield* missingKind(repoDir)
+    kind = chosen
+    if (chosen === "no-code") return noCode()
+    const commands = yield* commandsFor(chosen, config, options.inPlace)
+
+    const envFiles = envEntries(workDir)
+    if (options.inPlace) {
+      if (envFiles.length > 0) {
+        return result("fail", `env files in the repo: ${envFiles.join(", ")}. Run without --in-place, or move them out`)
+      }
+      notes.push("in-place: no clone and no install")
+    } else if (envFiles.length > 0) {
+      for (const file of envFiles) unlinkSync(join(workDir, file))
+      notes.push(`deleted from the fresh copy: ${envFiles.join(", ")}`)
+    }
+
+    const health = config?.health
+    if (chosen === "app" && !commands.desktop && !health) {
+      return yield* new CheckError({ reason: `kind app needs a health URL. Add "health": {"url": "http://localhost:<port>"} to zero-key.json` })
+    }
+    const busy = health ? yield* probe(health.url) : undefined
+    if (health && busy !== undefined && chosen !== "library-cli" && !commands.desktop) {
+      return result("port-busy", `${health.url} already answers (HTTP ${busy}); not started, because something else serves it`)
+    }
+
+    if (!options.inPlace) {
+      for (const command of commands.install) {
         const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
         steps.push(step)
         yield* failIfNonZero(step, "install")
@@ -184,27 +237,24 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     }
 
     const runTests = Effect.gen(function*() {
-      const commands = config?.test ?? DEFAULTS.test
-      for (const command of commands) {
+      for (const command of commands.test) {
         const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
         steps.push(step)
         yield* failIfNonZero(step, "test")
       }
-      return commands.join(" && ")
+      return commands.test.join(" && ")
     })
 
     /** Run every dev command but the last to its end, and start the last one. */
-    const startDev = Effect.gen(function*() {
-      const commands = config?.dev ?? DEFAULTS.dev
-      const last = commands.at(-1)
-      if (!last) return yield* new CheckError({ reason: "dev is empty in zero-key.json" })
-      for (const command of commands.slice(0, -1)) {
-        const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
-        steps.push(step)
-        yield* failIfNonZero(step, "dev")
-      }
-      return yield* start(last, workDir, env, log)
-    })
+    const startDev = (own?: OutputLog) =>
+      Effect.gen(function*() {
+        for (const command of commands.dev.slice(0, -1)) {
+          const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
+          steps.push(step)
+          yield* failIfNonZero(step, "dev")
+        }
+        return yield* start(commands.dev.at(-1)!, workDir, env, log, own)
+      })
 
     switch (chosen) {
       case "library-cli": {
@@ -212,7 +262,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         return result("pass", `\`${ran}\` exited 0`)
       }
       case "app": {
-        if (desktop) {
+        if (commands.desktop) {
           notes.push("desktop app: not started; ran the test command instead")
           const ran = yield* runTests
           return result("pass", `desktop app not started; \`${ran}\` exited 0`)
@@ -222,7 +272,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         if ((yield* probe(url)) !== undefined) {
           return result("port-busy", `${url} began to answer before the app started; not started`)
         }
-        const running = yield* startDev
+        const running = yield* startDev()
         const deadline = Date.now() + timeoutMs
         let exitCode: number | undefined
         running.exit.then((code) => (exitCode = code))
@@ -237,20 +287,22 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         return result("fail", `${url} did not answer HTTP 200 within ${timeoutMs / 1000} s`)
       }
       case "central-service": {
-        const running = yield* startDev
+        // Only the start command's own output counts: never install output, and never command text.
+        const own = new OutputLog()
+        const running = yield* startDev(own)
         const code = yield* Effect.promise(() => running.exit).pipe(Effect.timeoutOption(CENTRAL_FAIL_FAST_MS))
         if (Option.isNone(code)) {
           return result("fail", `\`${running.command}\` still ran after ${CENTRAL_FAIL_FAST_MS / 1000} s with no keys; it must fail fast`)
         }
         if (code.value === 0) return result("fail", `\`${running.command}\` exited 0 with no keys; it must fail and name the missing key`)
-        const output = log.text()
+        const output = withoutEchoes(own.text())
         const required = config?.requiredKeys ?? []
         const named = required.length > 0
           ? required.find((key) => new RegExp(`\\b${key}\\b`).test(output))
           : KEY_NAME.exec(output)?.[0]
         if (!named) {
           const wanted = required.length > 0 ? required.join(", ") : "a *KEY, *TOKEN, or *SECRET name"
-          return result("fail", `exited ${code.value} but its output names none of: ${wanted}`)
+          return result("fail", `exited ${code.value} but its own output names none of: ${wanted}`)
         }
         return result("pass", `failed fast (exit ${code.value}) and named ${named}`)
       }

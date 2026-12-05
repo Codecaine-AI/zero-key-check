@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { ALLOWED_ENV_NAMES, pickNode, type NodeCandidate } from "../src/env.ts"
@@ -18,12 +18,13 @@ const git = (cwd: string, ...args: Array<string>) => {
   if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`)
 }
 
-/** A git repo made from fixtures/<name>, committed, in a fresh temp dir. */
-const fixtureRepo = (name: string): string => {
+/** A git repo made from fixtures/<name>, committed, in a fresh temp dir. `before` adds files to commit with it, even ignored ones. */
+const fixtureRepo = (name: string, before?: (dir: string) => void): string => {
   const dir = mkdtempSync(join(WORK, `${name}-`))
   cpSync(join(ROOT, "fixtures", name), dir, { recursive: true })
+  before?.(dir)
   git(dir, "init", "-q", "-b", "main")
-  git(dir, "add", "-A")
+  git(dir, "add", "-A", "-f")
   git(dir, "commit", "-q", "-m", "fixture")
   return dir
 }
@@ -38,7 +39,7 @@ interface Result {
 const runCli = async (...args: Array<string>) => {
   const child = Bun.spawn(["bun", CLI, ...args, "--json"], { cwd: WORK, env: PARENT_ENV, stdout: "pipe", stderr: "pipe" })
   const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
-  return { exitCode, json: JSON.parse(stdout) as Result & { results?: ReadonlyArray<Result & { repo: string }> } }
+  return { exitCode, stdout, json: JSON.parse(stdout) as Result & { notes: ReadonlyArray<string>; results?: ReadonlyArray<Result & { repo: string }> } }
 }
 
 describe("verdicts by kind, fresh-copy mode", () => {
@@ -67,8 +68,59 @@ describe("verdicts by kind, fresh-copy mode", () => {
     writeFileSync(join(repo, ".env"), "OPENAI_API_KEY=fixture\n")
     const run = await runCli(repo, "--in-place")
     expect(run.json.verdict).toBe("fail")
-    expect(run.json.reason).toContain("untracked env files in the repo: .env")
+    expect(run.json.reason).toContain("env files in the repo: .env")
   })
+
+  test("a tracked .env is deleted from the fresh copy before install, by name and never by value", async () => {
+    const repo = fixtureRepo("env-file-lib", (dir) => writeFileSync(join(dir, ".env"), "ZKC_FIXTURE_KEY=tracked-secret-value\n"))
+    const run = await runCli(repo)
+    expect(run.json.verdict).toBe("fail")
+    expect(run.json.notes).toContain("deleted from the fresh copy: .env")
+    expect(run.stdout).not.toContain("tracked-secret-value")
+  })
+
+  test.each([
+    ["a tracked .env", (dir: string) => writeFileSync(join(dir, ".env"), "ZKC_FIXTURE_KEY=x\n"), () => {}],
+    ["an untracked .env symlink", () => {}, (dir: string) => {
+      writeFileSync(join(WORK, "outside-secret.txt"), "ZKC_FIXTURE_KEY=x\n")
+      symlinkSync(join(WORK, "outside-secret.txt"), join(dir, ".env"))
+    }]
+  ])("in place, a repo with %s is refused", async (_name, beforeCommit, afterCommit) => {
+    const repo = fixtureRepo("env-file-lib", beforeCommit)
+    afterCommit(repo)
+    const run = await runCli(repo, "--in-place")
+    expect(run.json.verdict).toBe("fail")
+    expect(run.json.reason).toContain("env files in the repo: .env")
+  })
+
+  test("central-service fails when only the install output names the key and the service fails for another reason", async () => {
+    const run = await runCli(fixtureRepo("noisy-central"))
+    expect(run.json.verdict).toBe("fail")
+    expect(run.exitCode).toBe(1)
+  })
+
+  test("an empty test list is a config error, not a pass", async () => {
+    const run = await runCli(fixtureRepo("empty-test-lib"))
+    expect(run.json.verdict).toBe("error")
+    expect(run.json.reason).toContain("test")
+  })
+
+  test("the kind comes from the committed zero-key.json, not an uncommitted edit", async () => {
+    const repo = fixtureRepo("key-lib")
+    writeFileSync(join(repo, "zero-key.json"), JSON.stringify({ kind: "no-code" }))
+    const run = await runCli(repo)
+    expect(run.json.verdict).toBe("fail")
+  })
+})
+
+test("git commands the check starts never run the repo's fsmonitor hook with the caller's env", async () => {
+  const repo = fixtureRepo("fsmonitor-lib")
+  git(repo, "config", "core.fsmonitor", join(repo, "monitor.sh"))
+  writeFileSync(join(repo, "ok.test.ts"), "import { test } from \"bun:test\"\ntest(\"edited\", () => {})\n")
+  const run = await runCli(repo)
+  expect(run.json.verdict).toBe("pass")
+  const saw = join(repo, "monitor-saw-env.txt")
+  expect(existsSync(saw) ? readFileSync(saw, "utf8") : "").not.toContain("ZKC_CANARY")
 })
 
 test("the child gets only the allowed env names and a fresh, empty, temp HOME that is removed after", async () => {
@@ -98,8 +150,7 @@ test("an app whose health URL already answers is reported port-busy, not started
 })
 
 test("a repo with no zero-key.json and no --kind is an error that says how to add one", async () => {
-  const repo = fixtureRepo("clean-lib")
-  rmSync(join(repo, "zero-key.json"))
+  const repo = fixtureRepo("clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))
   const run = await runCli(repo)
   expect(run.json.verdict).toBe("error")
   expect(run.json.reason).toContain("add zero-key.json at the repo root")

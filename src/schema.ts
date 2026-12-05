@@ -9,7 +9,10 @@ export const Kind = Schema.Literals(["app", "library-cli", "central-service", "n
 export type Kind = typeof Kind.Type
 export const KINDS: ReadonlyArray<Kind> = ["app", "library-cli", "central-service", "no-code"]
 
-const Commands = Schema.Array(Schema.String)
+/** One shell command. A blank one is a config error. */
+const Command = Schema.String.check(Schema.isPattern(/\S/))
+/** A list of commands. Each kind decides which lists must be non-empty (check.ts `commandsFor`). */
+const Commands = Schema.Array(Command)
 
 /** `zero-key.json` at a repo root. */
 export const ZeroKeyConfig = Schema.Struct({

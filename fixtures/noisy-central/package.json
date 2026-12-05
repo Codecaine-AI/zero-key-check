@@ -1,0 +1,1 @@
+{ "name": "noisy-central", "private": true, "type": "module", "scripts": { "dev": "bun server.ts" } }

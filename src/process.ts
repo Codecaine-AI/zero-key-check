@@ -97,16 +97,12 @@ const killGroup = async (running: Running): Promise<void> => {
   }
 }
 
-/**
- * Start `command` in a new process group. Closing the Scope kills the group.
- * `log` gets the command line and its output. `own`, when given, gets only this command's output.
- */
+/** Start `command` in a new process group. Closing the Scope kills the group. */
 export const start = (
   command: string,
   cwd: string,
   env: Readonly<Record<string, string>>,
-  log: OutputLog,
-  own?: OutputLog
+  log: OutputLog
 ): Effect.Effect<Running, SpawnError, Scope.Scope> =>
   Effect.acquireRelease(
     Effect.try({
@@ -115,12 +111,8 @@ export const start = (
         const [program, ...args] = argvFor(resolved, env.PATH ?? "", cwd)
         log.note(`$ ${resolved}`)
         const child = spawn(program ?? "/bin/sh", args, { cwd, env: { ...env }, detached: true, stdio: ["ignore", "pipe", "pipe"] })
-        const write = (chunk: string) => {
-          log.write(chunk)
-          own?.write(chunk)
-        }
-        child.stdout?.setEncoding("utf8").on("data", write)
-        child.stderr?.setEncoding("utf8").on("data", write)
+        child.stdout?.setEncoding("utf8").on("data", (chunk: string) => log.write(chunk))
+        child.stderr?.setEncoding("utf8").on("data", (chunk: string) => log.write(chunk))
         const exit = new Promise<number>((resolve) => {
           child.on("error", (error) => {
             log.note(`spawn failed: ${error.message}`)

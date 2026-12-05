@@ -1,0 +1,10 @@
+{
+  "name": "central-db-error",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start-bun": "# needs DEEPGRAM_API_KEY\nbun run serve",
+    "start-npm": "# needs DEEPGRAM_API_KEY\nnpm run serve",
+    "serve": "bun server.ts"
+  }
+}

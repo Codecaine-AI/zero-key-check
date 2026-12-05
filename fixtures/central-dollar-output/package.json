@@ -1,1 +1,0 @@
-{ "name": "central-dollar-output", "private": true, "type": "module", "scripts": { "dev": "bun server.ts" } }

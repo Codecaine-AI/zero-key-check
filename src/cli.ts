@@ -25,6 +25,7 @@ Run a repo with an empty env and no HOME secrets, and check it by its kind.
   --audit <audit.json>  Check each row of { rows: [{ repo, kind }] }, repo relative to the workspace
   --workspace <dir>     The root that audit rows are relative to (default: ~/workspace)
   --json                Print a machine-readable result
+  --central-window-ms <ms>  The central-service window per run (default 30000; for tests)
   -h, --help            Print this help
 
 Exit: 0 all passed, 1 a check failed or could not run, 2 bad arguments, 3 only busy ports.`
@@ -47,6 +48,7 @@ interface Args {
   readonly workspace: string | undefined
   readonly json: boolean
   readonly help: boolean
+  readonly centralWindowMs: number | undefined
 }
 
 const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError> =>
@@ -58,6 +60,7 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
     let inPlace = false
     let json = false
     let help = false
+    let centralWindowMs: number | undefined
     for (let i = 0; i < argv.length; i++) {
       const arg = argv[i]!
       const value = () => {
@@ -68,6 +71,12 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
         case "--kind": kind = value(); if (!kind) return yield* new UsageError({ message: "--kind needs a value" }); break
         case "--audit": audit = value(); if (!audit) return yield* new UsageError({ message: "--audit needs a file" }); break
         case "--workspace": workspace = value(); if (!workspace) return yield* new UsageError({ message: "--workspace needs a dir" }); break
+        case "--central-window-ms": {
+          const ms = Number(value())
+          if (!Number.isInteger(ms) || ms <= 0) return yield* new UsageError({ message: "--central-window-ms needs a positive whole number of ms" })
+          centralWindowMs = ms
+          break
+        }
         case "--in-place": inPlace = true; break
         case "--json": json = true; break
         case "-h": case "--help": help = true; break
@@ -77,7 +86,7 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
       }
     }
     if (positional.length > 1) return yield* new UsageError({ message: `one repo-dir only, got: ${positional.join(" ")}` })
-    return { repoDir: positional[0] ?? ".", kind, inPlace, audit, workspace, json, help }
+    return { repoDir: positional[0] ?? ".", kind, inPlace, audit, workspace, json, help, centralWindowMs }
   })
 
 const optional = (name: string) => Config.String(name).pipe(Config.option, Config.map(Option.getOrUndefined))
@@ -115,6 +124,7 @@ const program = Effect.gen(function*() {
   if (args.help) return yield* Console.log(USAGE)
   const kind = yield* decodeKind(args.kind)
   const host = yield* readHost
+  const windowOption = args.centralWindowMs === undefined ? {} : { centralWindowMs: args.centralWindowMs }
   const say = (text: string) => (args.json ? Effect.void : Console.log(text))
 
   let results: Array<CheckResult>
@@ -127,14 +137,14 @@ const program = Effect.gen(function*() {
     const workspace = resolve(args.workspace ?? join(host.home, "workspace"))
     results = []
     for (const row of audit.rows) {
-      const result = yield* checkRepo(host, { repoDir: join(workspace, row.repo), kind: row.kind ?? kind, inPlace: args.inPlace, label: row.repo })
+      const result = yield* checkRepo(host, { repoDir: join(workspace, row.repo), kind: row.kind ?? kind, inPlace: args.inPlace, label: row.repo, ...windowOption })
       results.push(result)
       yield* say(formatResult(result))
     }
     yield* say(`\n${formatTable(results)}`)
     if (args.json) yield* Console.log(JSON.stringify({ results }, null, 2))
   } else {
-    const result = yield* checkRepo(host, { repoDir: args.repoDir, kind, inPlace: args.inPlace })
+    const result = yield* checkRepo(host, { repoDir: args.repoDir, kind, inPlace: args.inPlace, ...windowOption })
     results = [result]
     yield* say(formatResult(result))
     if (args.json) yield* Console.log(JSON.stringify(result, null, 2))

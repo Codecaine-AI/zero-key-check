@@ -26,7 +26,8 @@ export const ZeroKeyConfig = Schema.Struct({
       timeoutSec: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0)))
     })
   ),
-  requiredKeys: Schema.optional(Schema.Array(Schema.String)),
+  /** The env names a central service refuses to start without. Required for kind central-service. */
+  requiredKeys: Schema.optional(Schema.Array(Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/)))),
   desktop: Schema.optional(Schema.Boolean)
 })
 export type ZeroKeyConfig = typeof ZeroKeyConfig.Type

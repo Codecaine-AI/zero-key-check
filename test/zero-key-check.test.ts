@@ -47,8 +47,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     ["clean-app", "pass", 0],
     ["key-app", "fail", 1],
     ["clean-lib", "pass", 0],
-    ["key-lib", "fail", 1],
-    ["central-service", "pass", 0]
+    ["key-lib", "fail", 1]
   ])("%s -> %s", async (fixture, verdict, exitCode) => {
     const run = await runCli(fixtureRepo(fixture))
     expect(run.json.verdict).toBe(verdict)
@@ -108,19 +107,34 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(inPlace.json.reason).toContain("without --in-place")
   })
 
-  test.each([
-    ["a multi-line start script names the key only in a comment", "central-multiline-script", "fail"],
-    ["the start script calls a second script that names the key only in a comment", "central-nested-script", "fail"],
-    ["the service prints \"$ DEEPGRAM_API_KEY is required\"", "central-dollar-output", "pass"]
-  ])("central-service verdict when %s", async (_case, fixture, verdict) => {
-    const run = await runCli(fixtureRepo(fixture))
-    expect(run.json.verdict).toBe(verdict)
+  test("central-service passes: it fails fast with no keys and serves with fake keys, and its server is stopped after", async () => {
+    const run = await runCli(fixtureRepo("central-service"), "--central-window-ms", "3000")
+    expect(run.json.verdict).toBe("pass")
+    expect(run.exitCode).toBe(0)
+    expect(await fetch("http://127.0.0.1:47814/").then(() => "answered", () => "closed")).toBe("closed")
   })
 
-  test("central-service fails when only the install output names the key and the service fails for another reason", async () => {
-    const run = await runCli(fixtureRepo("noisy-central"))
+  test.each([
+    ["bun", "bun run start-bun"],
+    ["npm", "npm run start-npm"]
+  ])("central-db-error fails through %s: it fails the same way with fake keys, though its script names the key", async (_runner, start) => {
+    const repo = fixtureRepo("central-db-error", (dir) =>
+      writeFileSync(join(dir, "zero-key.json"), JSON.stringify({ kind: "central-service", dev: [start], requiredKeys: ["DEEPGRAM_API_KEY"] })))
+    const run = await runCli(repo, "--central-window-ms", "3000")
     expect(run.json.verdict).toBe("fail")
-    expect(run.exitCode).toBe(1)
+    expect(run.json.reason).toContain("fails the same way with fake keys")
+  })
+
+  test("central-no-failfast fails: with no keys it still runs at the end of the window", async () => {
+    const run = await runCli(fixtureRepo("central-no-failfast"), "--central-window-ms", "1500")
+    expect(run.json.verdict).toBe("fail")
+    expect(run.json.reason).toContain("must fail fast")
+  })
+
+  test("central-missing-required is a config error: a central service must list requiredKeys", async () => {
+    const run = await runCli(fixtureRepo("central-missing-required"))
+    expect(run.json.verdict).toBe("error")
+    expect(run.json.reason).toContain("requiredKeys")
   })
 
   test("an empty test list is a config error, not a pass", async () => {

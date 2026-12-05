@@ -1,1 +1,0 @@
-{ "kind": "central-service", "install": ["bun install-notes.ts"], "requiredKeys": ["DEEPGRAM_API_KEY"] }

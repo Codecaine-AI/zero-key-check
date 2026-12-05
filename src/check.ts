@@ -7,10 +7,9 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSy
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
-import { Data, Effect, Option, Schema } from "effect"
+import { Data, Effect, Schema } from "effect"
 import { buildChildEnv, findNodes, type Host } from "./env.ts"
 import { OutputLog, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
-import { allScriptLines, readScripts, silentStart, withoutScriptLines } from "./scripts.ts"
 import { KINDS, type Kind, type ZeroKeyConfig, ZeroKeyConfigJson } from "./schema.ts"
 
 export type Verdict = "pass" | "fail" | "port-busy" | "error"
@@ -35,6 +34,8 @@ export interface CheckOptions {
   readonly inPlace: boolean
   /** How the repo is named in the result. Defaults to the absolute path. */
   readonly label?: string
+  /** How long each central-service run gets. Defaults to CENTRAL_WINDOW_MS. Tests set it lower. */
+  readonly centralWindowMs?: number
 }
 
 /** A check could not run as asked. The reason says what to change. */
@@ -52,10 +53,10 @@ export const DEFAULTS = {
 
 /** A step may take this long before the check calls it hung. */
 const STEP_TIMEOUT_MS = 15 * 60 * 1000
-/** A central service must fail within this time. */
-export const CENTRAL_FAIL_FAST_MS = 30 * 1000
-/** Text that names a key, when `requiredKeys` lists none. */
-const KEY_NAME = /\b[A-Z][A-Z0-9_]*(KEY|TOKEN|SECRET)\b/
+/** A central service must fail within this time with no keys, and must not with fake keys. */
+export const CENTRAL_WINDOW_MS = 30 * 1000
+/** With fake keys, an exit with a new exit code counts only after this long (or after run 1 took longer). */
+const CENTRAL_MIN_RUN2_MS = 2 * 1000
 
 const TAIL = 30
 
@@ -153,7 +154,11 @@ const commandsFor = (kind: Kind, config: ZeroKeyConfig | undefined, inPlace: boo
         return yield* new CheckError({ reason: `"${step}" in zero-key.json is empty. Kind ${kind}${desktop ? " (desktop)" : ""} needs at least one ${step} command` })
       }
     }
-    return { ...lists, desktop }
+    const requiredKeys = config?.requiredKeys ?? []
+    if (kind === "central-service" && requiredKeys.length === 0) {
+      return yield* new CheckError({ reason: `kind central-service needs "requiredKeys" in zero-key.json: the keys it must refuse to start without, for example ["DEEPGRAM_API_KEY"]` })
+    }
+    return { ...lists, desktop, requiredKeys }
   })
 
 
@@ -252,21 +257,15 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
       return commands.test.join(" && ")
     })
 
-    /**
-     * Run every dev command but the last to its end, and start the last one. A command that runs a
-     * package.json script runs in its silent form, so the runner does not echo the script.
-     */
-    const scripts = readScripts(workDir)
-    const devCommands = commands.dev.map((command) => silentStart(command, scripts))
-    const startDev = (own?: OutputLog) =>
-      Effect.gen(function*() {
-        for (const dev of devCommands.slice(0, -1)) {
-          const step = yield* runStep(dev.command, workDir, env, log, STEP_TIMEOUT_MS)
-          steps.push(step)
-          yield* failIfNonZero(step, "dev")
-        }
-        return yield* start(devCommands.at(-1)!.command, workDir, env, log, own)
-      })
+    /** Run every dev command but the last to its end. The last one is the start command. */
+    const devSetup = Effect.gen(function*() {
+      for (const command of commands.dev.slice(0, -1)) {
+        const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
+        steps.push(step)
+        yield* failIfNonZero(step, "dev")
+      }
+    })
+    const startCommand = commands.dev.at(-1)!
 
     switch (chosen) {
       case "library-cli": {
@@ -284,7 +283,8 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         if ((yield* probe(url)) !== undefined) {
           return result("port-busy", `${url} began to answer before the app started; not started`)
         }
-        const running = yield* startDev()
+        yield* devSetup
+        const running = yield* start(startCommand, workDir, env, log)
         const deadline = Date.now() + timeoutMs
         let exitCode: number | undefined
         running.exit.then((code) => (exitCode = code))
@@ -299,24 +299,35 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         return result("fail", `${url} did not answer HTTP 200 within ${timeoutMs / 1000} s`)
       }
       case "central-service": {
-        // Only the start command's own output counts: never install output, and never command text.
-        const own = new OutputLog()
-        const running = yield* startDev(own)
-        const code = yield* Effect.promise(() => running.exit).pipe(Effect.timeoutOption(CENTRAL_FAIL_FAST_MS))
-        if (Option.isNone(code)) {
-          return result("fail", `\`${running.command}\` still ran after ${CENTRAL_FAIL_FAST_MS / 1000} s with no keys; it must fail fast`)
+        // The verdict never reads output. It compares a run with no keys to a run with fake keys.
+        const windowMs = options.centralWindowMs ?? CENTRAL_WINDOW_MS
+        const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`
+        yield* devSetup
+
+        // Run 1: no keys. It must exit non-zero within the window.
+        log.note("--- run 1: no keys")
+        const run1 = yield* runStep(startCommand, workDir, env, log, windowMs)
+        if (run1.exitCode === null) {
+          return result("fail", `\`${startCommand}\` still ran after ${seconds(windowMs)} with no keys; it must fail fast`)
         }
-        if (code.value === 0) return result("fail", `\`${running.command}\` exited 0 with no keys; it must fail and name the missing key`)
-        const output = withoutScriptLines(own.text(), [...devCommands.flatMap((c) => c.scriptLines), ...allScriptLines(workDir)])
-        const required = config?.requiredKeys ?? []
-        const named = required.length > 0
-          ? required.find((key) => new RegExp(`\\b${key}\\b`).test(output))
-          : KEY_NAME.exec(output)?.[0]
-        if (!named) {
-          const wanted = required.length > 0 ? required.join(", ") : "a *KEY, *TOKEN, or *SECRET name"
-          return result("fail", `exited ${code.value} but its own output names none of: ${wanted}`)
+        if (run1.exitCode === 0) return result("fail", `\`${startCommand}\` exited 0 with no keys; it must fail fast with a non-zero exit`)
+
+        // Run 2: the same command with each required key set to a fake value. It must not fail the same way.
+        const fakeEnv = { ...env, ...Object.fromEntries(commands.requiredKeys.map((key) => [key, `zkc-fake-${key}`])) }
+        log.note(`--- run 2: fake ${commands.requiredKeys.join(", ")}`)
+        const run2 = yield* runStep(startCommand, workDir, fakeEnv, log, windowMs)
+        const run1Text = `exit ${run1.exitCode} after ${seconds(run1.durationMs)}`
+        if (run2.exitCode === null) {
+          return result("pass", `with no keys it failed fast (${run1Text}); with fake keys it still ran after ${seconds(windowMs)}`)
         }
-        return result("pass", `failed fast (exit ${code.value}) and named ${named}`)
+        const later = run2.durationMs > CENTRAL_MIN_RUN2_MS || run2.durationMs > run1.durationMs
+        if (run2.exitCode !== run1.exitCode && later) {
+          return result("pass", `with no keys it failed fast (${run1Text}); with fake keys it got further (exit ${run2.exitCode} after ${seconds(run2.durationMs)})`)
+        }
+        return result(
+          "fail",
+          `it fails the same way with fake keys (no keys: ${run1Text}; fake keys: exit ${run2.exitCode} after ${seconds(run2.durationMs)}), so a missing key is not the cause`
+        )
       }
     }
   })

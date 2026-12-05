@@ -1,0 +1,1 @@
+{ "kind": "central-service", "dev": ["bun run start-bun"], "requiredKeys": ["DEEPGRAM_API_KEY"] }

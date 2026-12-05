@@ -13,9 +13,9 @@ The child process gets only these variables:
 - `PLAYWRIGHT_BROWSERS_PATH`, `RUSTUP_HOME` and `CARGO_HOME`, set to the real toolchain dirs when they exist.
 
 By default the check clones the repo's HEAD into a temp dir (`git clone --local --no-hardlinks`), runs the install command, then runs the kind's check.
-The clone never sees untracked files. The check also deletes every `.env*` file in the clone before install, and lists the deleted names (never the values).
+The clone never sees untracked files. The check also deletes every `.env*` file or symlink in the clone, at any depth and inside `node_modules` too, before and after install. It lists the deleted paths, never the values.
 The kind and commands come from the committed `zero-key.json` in the clone, not from uncommitted edits.
-`bun` commands run with `--no-env-file`.
+`bun` commands run with `--no-env-file`. A dev or start command that runs a package.json script runs in its silent form (`bun run --silent X`, `npm run --silent X`, `npm start --silent`), so the script text is not echoed into the log.
 Git commands that the check starts get the same empty environment, with fsmonitor and hooks off.
 
 | Kind | Runs | Passes when |
@@ -59,7 +59,7 @@ An empty list for a step that the kind runs (for example `"test": []` on a libra
 bun install
 bun src/cli.ts ../my-repo                    # fresh copy, kind from zero-key.json
 bun src/cli.ts ../my-repo --kind library-cli # kind from the flag
-bun src/cli.ts ../my-repo --in-place         # no clone and no install; refuses any .env* file or symlink
+bun src/cli.ts ../my-repo --in-place         # no clone and no install; refuses any .env* file or symlink anywhere, node_modules too
 bun src/cli.ts --audit audit.json            # rows: [{ "repo": "codebases/x/y", "kind": "app" }], relative to ~/workspace
 bun src/cli.ts ../my-repo --json             # machine-readable result
 ```

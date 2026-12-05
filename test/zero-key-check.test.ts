@@ -93,6 +93,29 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).toContain("env files in the repo: .env")
   })
 
+  test("a tracked .env under a vendored node_modules is deleted from the fresh copy and refused in place", async () => {
+    const repo = fixtureRepo("vendor-env-lib", (dir) => {
+      mkdirSync(join(dir, "vendor", "node_modules", "fixture"), { recursive: true })
+      writeFileSync(join(dir, "vendor", "node_modules", "fixture", ".env"), "ZKC_FIXTURE_KEY=vendored-secret-value\n")
+    })
+    const fresh = await runCli(repo)
+    expect(fresh.json.verdict).toBe("fail")
+    expect(fresh.json.notes).toContain("deleted from the fresh copy: vendor/node_modules/fixture/.env")
+    expect(fresh.stdout).not.toContain("vendored-secret-value")
+    const inPlace = await runCli(repo, "--in-place")
+    expect(inPlace.json.verdict).toBe("fail")
+    expect(inPlace.json.reason).toContain("vendor/node_modules/fixture/.env")
+    expect(inPlace.json.reason).toContain("without --in-place")
+  })
+
+  test.each([
+    ["a multi-line start script names the key only in a comment", "central-multiline-script", "fail"],
+    ["the service prints \"$ DEEPGRAM_API_KEY is required\"", "central-dollar-output", "pass"]
+  ])("central-service verdict when %s", async (_case, fixture, verdict) => {
+    const run = await runCli(fixtureRepo(fixture))
+    expect(run.json.verdict).toBe(verdict)
+  })
+
   test("central-service fails when only the install output names the key and the service fails for another reason", async () => {
     const run = await runCli(fixtureRepo("noisy-central"))
     expect(run.json.verdict).toBe("fail")

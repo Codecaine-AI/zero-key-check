@@ -1,0 +1,6 @@
+{
+  "name": "central-multiline-script",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "# start the service\n# DEEPGRAM_API_KEY\nbun server.ts" }
+}

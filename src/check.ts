@@ -10,6 +10,7 @@ import { join, relative, resolve } from "node:path"
 import { Data, Effect, Option, Schema } from "effect"
 import { buildChildEnv, findNodes, type Host } from "./env.ts"
 import { OutputLog, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
+import { readScripts, silentStart, withoutScriptLines } from "./scripts.ts"
 import { KINDS, type Kind, type ZeroKeyConfig, ZeroKeyConfigJson } from "./schema.ts"
 
 export type Verdict = "pass" | "fail" | "port-busy" | "error"
@@ -90,24 +91,31 @@ const gitRunner = (env: Readonly<Record<string, string>>) => {
     spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv })
 }
 
-const SKIP_DIRS = new Set([".git", "node_modules"])
-
-/** Every `.env*` entry under `dir` that is not a directory: files and symlinks, tracked or not. */
+/**
+ * Every `.env*` entry under `dir` that is not a directory: files and symlinks, tracked or not,
+ * at any depth and inside node_modules too. Only `.git` is skipped. Symlinked directories are not followed.
+ */
 export const envEntries = (dir: string): ReadonlyArray<string> => {
   const found: Array<string> = []
-  const walk = (current: string, depth: number) => {
-    if (depth > 20) return
+  const pending = [dir]
+  for (let current = pending.pop(); current !== undefined; current = pending.pop()) {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       const full = join(current, entry.name)
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(full, depth + 1)
+        if (entry.name !== ".git") pending.push(full)
       } else if (entry.name.startsWith(".env")) {
         found.push(relative(dir, full))
       }
     }
   }
-  walk(dir, 0)
   return found.sort()
+}
+
+/** Delete every `.env*` entry in the fresh copy, and note each deleted path. Values are never read. */
+const deleteEnvEntries = (workDir: string, when: string, notes: Array<string>) => {
+  const found = envEntries(workDir)
+  for (const file of found) unlinkSync(join(workDir, file))
+  if (found.length > 0) notes.push(`deleted from the fresh copy${when}: ${found.join(", ")}`)
 }
 
 /** A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. */
@@ -148,8 +156,6 @@ const commandsFor = (kind: Kind, config: ZeroKeyConfig | undefined, inPlace: boo
     return { ...lists, desktop }
   })
 
-/** Output lines that a runner echoes as `$ <command>`. They are command text, not what the service said. */
-const withoutEchoes = (text: string) => text.split("\n").filter((line) => !line.startsWith("$ ")).join("\n")
 
 /** Check one repo. Never fails: every problem becomes a result with verdict `fail` or `error`. */
 export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<CheckResult> => {
@@ -208,15 +214,15 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     if (chosen === "no-code") return noCode()
     const commands = yield* commandsFor(chosen, config, options.inPlace)
 
-    const envFiles = envEntries(workDir)
     if (options.inPlace) {
+      const envFiles = envEntries(workDir)
       if (envFiles.length > 0) {
-        return result("fail", `env files in the repo: ${envFiles.join(", ")}. Run without --in-place, or move them out`)
+        const more = envFiles.length > 10 ? ` and ${envFiles.length - 10} more` : ""
+        return result("fail", `env files in the repo: ${envFiles.slice(0, 10).join(", ")}${more}. Run without --in-place`)
       }
       notes.push("in-place: no clone and no install")
-    } else if (envFiles.length > 0) {
-      for (const file of envFiles) unlinkSync(join(workDir, file))
-      notes.push(`deleted from the fresh copy: ${envFiles.join(", ")}`)
+    } else {
+      deleteEnvEntries(workDir, "", notes)
     }
 
     const health = config?.health
@@ -234,6 +240,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         steps.push(step)
         yield* failIfNonZero(step, "install")
       }
+      deleteEnvEntries(workDir, " after install", notes)
     }
 
     const runTests = Effect.gen(function*() {
@@ -245,15 +252,20 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
       return commands.test.join(" && ")
     })
 
-    /** Run every dev command but the last to its end, and start the last one. */
+    /**
+     * Run every dev command but the last to its end, and start the last one. A command that runs a
+     * package.json script runs in its silent form, so the runner does not echo the script.
+     */
+    const scripts = readScripts(workDir)
+    const devCommands = commands.dev.map((command) => silentStart(command, scripts))
     const startDev = (own?: OutputLog) =>
       Effect.gen(function*() {
-        for (const command of commands.dev.slice(0, -1)) {
-          const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
+        for (const dev of devCommands.slice(0, -1)) {
+          const step = yield* runStep(dev.command, workDir, env, log, STEP_TIMEOUT_MS)
           steps.push(step)
           yield* failIfNonZero(step, "dev")
         }
-        return yield* start(commands.dev.at(-1)!, workDir, env, log, own)
+        return yield* start(devCommands.at(-1)!.command, workDir, env, log, own)
       })
 
     switch (chosen) {
@@ -295,7 +307,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
           return result("fail", `\`${running.command}\` still ran after ${CENTRAL_FAIL_FAST_MS / 1000} s with no keys; it must fail fast`)
         }
         if (code.value === 0) return result("fail", `\`${running.command}\` exited 0 with no keys; it must fail and name the missing key`)
-        const output = withoutEchoes(own.text())
+        const output = withoutScriptLines(own.text(), devCommands.at(-1)!.scriptLines)
         const required = config?.requiredKeys ?? []
         const named = required.length > 0
           ? required.find((key) => new RegExp(`\\b${key}\\b`).test(output))

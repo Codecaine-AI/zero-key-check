@@ -13,7 +13,8 @@ The child process gets only these variables:
 - `PLAYWRIGHT_BROWSERS_PATH`, `RUSTUP_HOME` and `CARGO_HOME`, set to the real toolchain dirs when they exist.
 
 By default the check clones the repo's HEAD into a temp dir (`git clone --local --no-hardlinks`), runs the install command, then runs the kind's check.
-The clone never sees untracked files. The check also deletes every `.env*` file or symlink in the clone, at any depth and inside `node_modules` too, before and after install. It lists the deleted paths, never the values.
+For a project in a monorepo subdir, the check clones the git toplevel and works in the same subdir of the clone.
+The clone never sees untracked files. The check also deletes every `.env*` file or symlink in the clone (in any letter case, so `.ENV` too), at any depth and inside `node_modules` too, before and after install. It lists the deleted paths, never the values.
 The kind and commands come from the committed `zero-key.json` in the clone, not from uncommitted edits.
 `bun` commands run with `--no-env-file`.
 Git commands that the check starts get the same empty environment, with fsmonitor and hooks off.
@@ -41,7 +42,8 @@ It runs the start command (the last `dev` command) two times, each in a 30 s win
 1. **No keys.** It must exit non-zero within the window. Still running, or exit 0, is a fail.
 2. **Fake keys.** Each `requiredKeys` name is set to `zkc-fake-<NAME>`. It must not fail the same way.
    - Pass: it still runs at the end of the window.
-   - Pass: it exits with a different exit code, after more than 2 s or later than run 1 took.
+   - Pass: it exits with a different exit code than run 1.
+   - Pass: it lasts at least 2 s longer than run 1, for example when fake keys clear startup and a vendor call fails later.
    - Fail: anything else. Then the service fails the same way with fake keys, so a missing key is not the cause.
 
 The check stops each run's whole process group, so a server from run 2 does not stay up.
@@ -117,7 +119,7 @@ jobs:
       kind: app
 ```
 
-Inputs: `path` (default `.`) and `kind` (optional).
+Inputs: `path` (default `.`, can be a subdir such as `packages/api` in a monorepo) and `kind` (optional).
 
 ## Development
 

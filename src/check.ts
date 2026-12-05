@@ -55,8 +55,8 @@ export const DEFAULTS = {
 const STEP_TIMEOUT_MS = 15 * 60 * 1000
 /** A central service must fail within this time with no keys, and must not with fake keys. */
 export const CENTRAL_WINDOW_MS = 30 * 1000
-/** With fake keys, an exit with a new exit code counts only after this long (or after run 1 took longer). */
-const CENTRAL_MIN_RUN2_MS = 2 * 1000
+/** With fake keys, an exit with the same exit code still passes when run 2 lasts this much longer than run 1. */
+const CENTRAL_LONGER_RUN2_MS = 2 * 1000
 
 const TAIL = 30
 
@@ -93,7 +93,8 @@ const gitRunner = (env: Readonly<Record<string, string>>) => {
 }
 
 /**
- * Every `.env*` entry under `dir` that is not a directory: files and symlinks, tracked or not,
+ * Every `.env*` entry under `dir`, in any letter case (macOS opens `.ENV` as `.env`), that is not a
+ * directory: files and symlinks, tracked or not,
  * at any depth and inside node_modules too. Only `.git` is skipped. Symlinked directories are not followed.
  */
 export const envEntries = (dir: string): ReadonlyArray<string> => {
@@ -104,7 +105,7 @@ export const envEntries = (dir: string): ReadonlyArray<string> => {
       const full = join(current, entry.name)
       if (entry.isDirectory()) {
         if (entry.name !== ".git") pending.push(full)
-      } else if (entry.name.startsWith(".env")) {
+      } else if (entry.name.toLowerCase().startsWith(".env")) {
         found.push(relative(dir, full))
       }
     }
@@ -201,15 +202,23 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     const git = gitRunner(env)
 
     // In place, the working tree is the source. In a fresh copy, only the cloned HEAD is.
+    // A project in a monorepo subdir: clone the git toplevel, and work in the same subdir of the clone.
     let workDir = repoDir
+    let scanRoot = repoDir
     if (!options.inPlace) {
       if (git(repoDir, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() !== "true") {
         return yield* new CheckError({ reason: `${repoDir} is not a git repo. Commit it, or pass --in-place` })
       }
+      const top = git(repoDir, ["rev-parse", "--show-toplevel"]).stdout.trim()
+      if (!top) return yield* new CheckError({ reason: `cannot find the git toplevel of ${repoDir}` })
+      const subdir = relative(realpathSync(top), realpathSync(repoDir))
       if (git(repoDir, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes are not in the fresh copy")
-      workDir = join(root, "repo")
-      const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", repoDir, workDir])
+      scanRoot = join(root, "repo")
+      const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", top, scanRoot])
       if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
+      workDir = join(scanRoot, subdir)
+      if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
+      if (!existsSync(workDir)) return yield* new CheckError({ reason: `${subdir} is not in the committed HEAD of ${top}` })
     }
 
     const config = yield* loadConfig(workDir)
@@ -220,14 +229,14 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     const commands = yield* commandsFor(chosen, config, options.inPlace)
 
     if (options.inPlace) {
-      const envFiles = envEntries(workDir)
+      const envFiles = envEntries(scanRoot)
       if (envFiles.length > 0) {
         const more = envFiles.length > 10 ? ` and ${envFiles.length - 10} more` : ""
         return result("fail", `env files in the repo: ${envFiles.slice(0, 10).join(", ")}${more}. Run without --in-place`)
       }
       notes.push("in-place: no clone and no install")
     } else {
-      deleteEnvEntries(workDir, "", notes)
+      deleteEnvEntries(scanRoot, "", notes)
     }
 
     const health = config?.health
@@ -245,7 +254,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         steps.push(step)
         yield* failIfNonZero(step, "install")
       }
-      deleteEnvEntries(workDir, " after install", notes)
+      deleteEnvEntries(scanRoot, " after install", notes)
     }
 
     const runTests = Effect.gen(function*() {
@@ -320,8 +329,8 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         if (run2.exitCode === null) {
           return result("pass", `with no keys it failed fast (${run1Text}); with fake keys it still ran after ${seconds(windowMs)}`)
         }
-        const later = run2.durationMs > CENTRAL_MIN_RUN2_MS || run2.durationMs > run1.durationMs
-        if (run2.exitCode !== run1.exitCode && later) {
+        const longer = run2.durationMs >= run1.durationMs + CENTRAL_LONGER_RUN2_MS
+        if (run2.exitCode !== run1.exitCode || longer) {
           return result("pass", `with no keys it failed fast (${run1Text}); with fake keys it got further (exit ${run2.exitCode} after ${seconds(run2.durationMs)})`)
         }
         return result(

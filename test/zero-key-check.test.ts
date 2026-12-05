@@ -125,6 +125,37 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).toContain("fails the same way with fake keys")
   })
 
+  test("central-late-vendor-fail passes: with a fake key it clears startup and exits with the same code over 2 s later", async () => {
+    const run = await runCli(fixtureRepo("central-late-vendor-fail"), "--central-window-ms", "10000")
+    expect(run.json.verdict).toBe("pass")
+  })
+
+  test("a tracked .ENV counts as an env file: deleted from the fresh copy and refused in place", async () => {
+    const repo = fixtureRepo("env-file-lib", (dir) => writeFileSync(join(dir, ".ENV"), "ZKC_FIXTURE_KEY=upper-secret-value\n"))
+    const fresh = await runCli(repo)
+    expect(fresh.json.verdict).toBe("fail")
+    expect(fresh.json.notes).toContain("deleted from the fresh copy: .ENV")
+    expect(fresh.stdout).not.toContain("upper-secret-value")
+    const inPlace = await runCli(repo, "--in-place")
+    expect(inPlace.json.verdict).toBe("fail")
+    expect(inPlace.json.reason).toContain("env files in the repo: .ENV")
+  })
+
+  test.each([
+    ["clean-lib", "pass"],
+    ["key-lib", "fail"]
+  ])("fresh copy of a monorepo subdir: packages/%s -> %s", async (fixture, verdict) => {
+    const mono = mkdtempSync(join(WORK, "mono-"))
+    cpSync(join(ROOT, "fixtures", fixture), join(mono, "packages", fixture), { recursive: true })
+    writeFileSync(join(mono, "README.md"), "monorepo\n")
+    git(mono, "init", "-q", "-b", "main")
+    git(mono, "add", "-A")
+    git(mono, "commit", "-q", "-m", "monorepo")
+    const run = await runCli(join(mono, "packages", fixture))
+    expect(run.json.verdict).toBe(verdict)
+    expect(run.json.reason).not.toContain("git clone failed")
+  })
+
   test("central-no-failfast fails: with no keys it still runs at the end of the window", async () => {
     const run = await runCli(fixtureRepo("central-no-failfast"), "--central-window-ms", "1500")
     expect(run.json.verdict).toBe("fail")

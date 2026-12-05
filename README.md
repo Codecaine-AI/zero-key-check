@@ -26,6 +26,7 @@ Git commands that the check starts get the same empty environment, with fsmonito
 | `library-cli` | install, then test | the test command exits 0 |
 | `central-service` | install, then the start command twice | see [Central services](#central-services) |
 | `no-code` | nothing | always, with a note |
+| any kind, row with `exception` | nothing | never: the verdict is `skipped`, with the row's reason |
 
 Safety rules:
 
@@ -69,6 +70,102 @@ With more than one `dev` command, the last one is the long-running one.
 An empty list for a step that the kind runs (for example `"test": []` on a library) is a config error.
 `--kind` on the command line overrides `kind` in the file.
 
+## The central list: `repos.json`
+
+`repos.json` at this repo's root names every in-scope repo. There is no per-repo CI gate; a weekly sweep checks the list.
+Per-PR CI stays only in knowledge-system, token-gateway and transcriber.
+
+```json
+{
+  "rows": [
+    { "repo": "codebases/lascari-ai/personal-site", "kind": "app",
+      "config": { "install": ["npm ci"], "dev": ["npm run dev"], "health": { "url": "http://127.0.0.1:5173/" } } },
+    { "repo": "codebases/codecaine/core/canvas", "kind": "library-cli",
+      "config": { "test": ["bun run test"] },
+      "workspace": { "root": "codebases/codecaine/core", "inputs": [".mirror", "canvas/.mirror"] } },
+    { "repo": "codebases/x/y", "kind": "central-service", "exception": { "reason": "health URL unknown" } }
+  ]
+}
+```
+
+- `repo` is relative to the workspace root (`~/workspace`, or `--workspace`).
+- `config` holds the same fields as `zero-key.json`. A committed `zero-key.json` in the repo wins over the whole `config`.
+- The kind comes from `zero-key.json`, then `config.kind`, then the row's `kind`. `--kind` on the command line overrides all three.
+- `exception: { reason }` makes the row report `skipped` with the reason. The row is never run, and never passes or fails.
+- An older audit file (`{ rows: [{ repo, kind }] }`, extra fields ignored) still works with `--audit`.
+
+### Meta-workspace members
+
+A member of a bun meta-workspace (such as `codecaine/core`, whose `members.json` lists separate git repos that core ignores) cannot install alone: its `workspace:*` siblings and its `.mirror/*.tgz` tarballs are not in its own clone.
+A row with `"workspace": { "root": "<workspace repo>", "inputs": [...] }` runs the member in a fresh copy of the whole workspace:
+
+1. Clone the workspace repo's HEAD (`git clone --local --no-hardlinks`).
+2. Clone each member in the copy's committed `members.json` from its local checkout, at HEAD. Members are shallow clones (`git clone --depth 1` over `file://`), because a member such as docs-system holds about 21 GB of history.
+3. Copy each declared input (an ignored path, such as `.mirror`) from the local workspace checkout. The result notes each copied input, because it does not come from git HEAD. `.mirror` comes from a private GitHub release (`bun run mirror`), so a fresh machine must run that first.
+4. Delete every `.env*` entry, run `install` at the workspace root of the copy, then run `dev` or `test` in the member's subdir.
+
+The env rules do not change: no `.env` files, and the empty child environment.
+
+## Weekly sweep
+
+`scripts/sweep.ts` runs the audit on `repos.json`, writes the JSON result to a folder, and keeps one GitHub issue in Codecaine-AI/zero-key-check, "Zero-key sweep: failing repos", up to date:
+
+- Fail or error rows: it opens the issue, or updates (and reopens) the one that exists. The body lists each row's repo, verdict, reason and last output line.
+- No fail or error rows: it closes the open issue with a comment.
+
+```sh
+bun scripts/sweep.ts --out ~/.local/state/zero-key-sweep            # run the audit, then open, update or close the issue
+bun scripts/sweep.ts --out /tmp/zks --dry-run                        # print the issue body; never call gh
+bun scripts/sweep.ts --out /tmp/zks --repos other.json --workspace ~/workspace
+```
+
+`gh` runs with the caller's environment and auth. Only the checked repos run with the empty environment.
+Pull each repo before the sweep if it must check the newest commits: the check clones each local checkout's HEAD.
+
+### Weekly timer on dev-01 (systemd user units)
+
+dev-01 is Linux. The lead installs these units; this repo does not install them.
+
+`~/.config/systemd/user/zero-key-sweep.service`:
+
+```ini
+[Unit]
+Description=Zero-key sweep of repos.json
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/codebases/codecaine/tools/zero-key-check
+ExecStart=%h/.bun/bin/bun scripts/sweep.ts --out %h/.local/state/zero-key-sweep
+TimeoutStartSec=6h
+```
+
+`~/.config/systemd/user/zero-key-sweep.timer`:
+
+```ini
+[Unit]
+Description=Weekly zero-key sweep
+
+[Timer]
+OnCalendar=Mon *-*-* 06:00:00
+Persistent=true
+RandomizedDelaySec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+```sh
+loginctl enable-linger "$USER"   # run user timers without a login session
+systemctl --user daemon-reload
+systemctl --user enable --now zero-key-sweep.timer
+systemctl --user list-timers zero-key-sweep.timer
+journalctl --user -u zero-key-sweep.service   # the last run's output
+```
+
+`gh auth status` must pass for that user, because the service uses its gh login.
+
 ## Local use
 
 ```sh
@@ -76,7 +173,7 @@ bun install
 bun src/cli.ts ../my-repo                    # fresh copy, kind from zero-key.json
 bun src/cli.ts ../my-repo --kind library-cli # kind from the flag
 bun src/cli.ts ../my-repo --in-place         # no clone and no install; refuses any .env* file or symlink anywhere, node_modules too
-bun src/cli.ts --audit audit.json            # rows: [{ "repo": "codebases/x/y", "kind": "app" }], relative to ~/workspace
+bun src/cli.ts --audit repos.json           # each row of the central list, relative to ~/workspace
 bun src/cli.ts ../my-repo --json             # machine-readable result
 ```
 
@@ -86,7 +183,7 @@ From another directory, without a clone of this repo in your PATH:
 bunx --bun --package file:/path/to/zero-key-check zero-key-check ../my-repo
 ```
 
-Exit codes: `0` all passed, `1` a check failed or could not run, `2` bad arguments, `3` only busy ports.
+Exit codes: `0` all passed (skipped rows count as passed), `1` a check failed or could not run, `2` bad arguments, `3` only busy ports.
 
 ## GitHub Action
 

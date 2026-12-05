@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * zero-key-check [repo-dir] [--kind <kind>] [--in-place] [--audit <audit.json>] [--workspace <dir>] [--json]
+ * zero-key-check [repo-dir] [--kind <kind>] [--in-place] [--audit <repos.json>] [--workspace <dir>] [--json]
  *
  * The one runner. It reads the caller's environment once, through Config, and only for PATH, HOME
  * and the toolchain locations. It is the only place that prints and sets the exit code.
@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Config, Console, Data, Effect, Option, Runtime, Schema } from "effect"
-import { checkRepo, type CheckResult } from "./check.ts"
+import { checkRepo, type CheckResult, skippedResult } from "./check.ts"
 import { bunDir, type Host } from "./env.ts"
 import { exitCodeFor, formatResult, formatTable } from "./report.ts"
 import { AuditFileJson, Kind, KINDS } from "./schema.ts"
@@ -22,7 +22,8 @@ Run a repo with an empty env and no HOME secrets, and check it by its kind.
   repo-dir              The repo to check (default: .)
   --kind <kind>         ${KINDS.join(" | ")} (default: from zero-key.json)
   --in-place            Check the repo where it is: no fresh clone, no install
-  --audit <audit.json>  Check each row of { rows: [{ repo, kind }] }, repo relative to the workspace
+  --audit <repos.json>  Check each row of { rows: [{ repo, kind, config, exception, workspace }] },
+                        repo relative to the workspace (an older { rows: [{ repo, kind }] } file works too)
   --workspace <dir>     The root that audit rows are relative to (default: ~/workspace)
   --json                Print a machine-readable result
   --central-window-ms <ms>  The central-service window per run (default 30000; for tests)
@@ -137,7 +138,18 @@ const program = Effect.gen(function*() {
     const workspace = resolve(args.workspace ?? join(host.home, "workspace"))
     results = []
     for (const row of audit.rows) {
-      const result = yield* checkRepo(host, { repoDir: join(workspace, row.repo), kind: row.kind ?? kind, inPlace: args.inPlace, label: row.repo, ...windowOption })
+      const result = row.exception
+        ? skippedResult(row.repo, row.config?.kind ?? row.kind, row.exception.reason)
+        : yield* checkRepo(host, {
+          repoDir: join(workspace, row.repo),
+          kind: undefined,
+          fallbackKind: row.kind ?? kind,
+          rowConfig: row.config,
+          workspace: row.workspace && { root: join(workspace, row.workspace.root), inputs: row.workspace.inputs ?? [] },
+          inPlace: args.inPlace,
+          label: row.repo,
+          ...windowOption
+        })
       results.push(result)
       yield* say(formatResult(result))
     }

@@ -1,0 +1,172 @@
+import { afterAll, describe, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { decideAction, issueBody, type SweepRow } from "../src/sweep.ts"
+
+const ROOT = join(import.meta.dir, "..")
+const CLI = join(ROOT, "src", "cli.ts")
+const WORK = mkdtempSync(join(realpathSync(tmpdir()), "zkc-list-"))
+afterAll(() => rmSync(WORK, { recursive: true, force: true }))
+
+const git = (cwd: string, ...args: Array<string>) => {
+  const run = spawnSync("git", ["-c", "user.name=zkc", "-c", "user.email=zkc@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" })
+  if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`)
+}
+
+const commitAll = (dir: string) => {
+  git(dir, "init", "-q", "-b", "main")
+  git(dir, "add", "-A")
+  git(dir, "commit", "-q", "-m", "fixture")
+}
+
+/** A workspace dir holding fixtures/<name> as a committed repo at `rel`. `edit` changes the copy before the commit. */
+const repoAt = (workspace: string, rel: string, fixture: string, edit?: (dir: string) => void) => {
+  const dir = join(workspace, rel)
+  cpSync(join(ROOT, "fixtures", fixture), dir, { recursive: true })
+  edit?.(dir)
+  commitAll(dir)
+  return dir
+}
+
+interface Row {
+  readonly repo: string
+  readonly kind: string | null
+  readonly verdict: string
+  readonly reason: string
+  readonly notes: ReadonlyArray<string>
+}
+
+/** Write repos.json in `workspace` and run the audit over it. */
+const audit = async (workspace: string, rows: ReadonlyArray<unknown>) => {
+  const file = join(workspace, "repos.json")
+  writeFileSync(file, JSON.stringify({ rows }))
+  const child = Bun.spawn(["bun", CLI, "--audit", file, "--workspace", workspace, "--json"], { cwd: WORK, stdout: "pipe", stderr: "pipe" })
+  const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
+  return { exitCode, results: (JSON.parse(stdout) as { results: ReadonlyArray<Row> }).results }
+}
+
+describe("row precedence", () => {
+  test("a committed zero-key.json wins over the row config, and the row says so", async () => {
+    const workspace = mkdtempSync(join(WORK, "ws-"))
+    repoAt(workspace, "lib", "clean-lib")
+    const { results } = await audit(workspace, [{ repo: "lib", kind: "app", config: { kind: "app", health: { url: "http://127.0.0.1:1/" } } }])
+    expect(results[0]!.kind).toBe("library-cli")
+    expect(results[0]!.verdict).toBe("pass")
+    expect(results[0]!.notes).toContain("config from the committed zero-key.json; the repos.json row config is not used")
+  })
+
+  test("with no zero-key.json the row config is used, and its kind wins over the row kind", async () => {
+    const workspace = mkdtempSync(join(WORK, "ws-"))
+    repoAt(workspace, "lib", "clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))
+    const { results } = await audit(workspace, [{ repo: "lib", kind: "app", config: { kind: "library-cli", test: ["bun test add.test.ts"] } }])
+    expect(results[0]!.kind).toBe("library-cli")
+    expect(results[0]!.verdict).toBe("pass")
+    expect(results[0]!.reason).toContain("bun test add.test.ts")
+    expect(results[0]!.notes).toContain("config from the repos.json row")
+  })
+
+  test("with neither zero-key.json nor a config kind, the row kind is used", async () => {
+    const workspace = mkdtempSync(join(WORK, "ws-"))
+    repoAt(workspace, "lib", "key-lib", (dir) => rmSync(join(dir, "zero-key.json"), { force: true }))
+    const { results, exitCode } = await audit(workspace, [{ repo: "lib", kind: "library-cli" }])
+    expect(results[0]!.kind).toBe("library-cli")
+    expect(results[0]!.verdict).toBe("fail")
+    expect(exitCode).toBe(1)
+  })
+})
+
+test("an exception row is skipped with its reason, never run, and does not fail the audit", async () => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  repoAt(workspace, "lib", "clean-lib")
+  const { results, exitCode } = await audit(workspace, [
+    { repo: "lib", kind: "library-cli" },
+    { repo: "missing", kind: "central-service", exception: { reason: "health URL unknown" } }
+  ])
+  expect(results.map((r) => [r.repo, r.verdict])).toEqual([["lib", "pass"], ["missing", "skipped"]])
+  expect(results[1]!.reason).toBe("exception: health URL unknown")
+  expect(exitCode).toBe(0)
+})
+
+describe("workspace member copy", () => {
+  /**
+   * A meta-workspace `ws` whose members alpha and beta are separate git repos, ignored by ws.
+   * alpha's test imports beta from ../beta and needs ../.mirror/pkg.tgz, which only the local ws checkout has.
+   */
+  const makeWorkspace = () => {
+    const workspace = mkdtempSync(join(WORK, "meta-"))
+    const ws = join(workspace, "ws")
+    mkdirSync(ws)
+    writeFileSync(join(ws, "members.json"), JSON.stringify([{ dir: "alpha" }, { dir: "beta" }]))
+    writeFileSync(join(ws, ".gitignore"), "/alpha/\n/beta/\n.mirror/\n")
+    commitAll(ws)
+    mkdirSync(join(ws, ".mirror"))
+    writeFileSync(join(ws, ".mirror", "pkg.tgz"), "local only\n")
+    const beta = join(ws, "beta")
+    mkdirSync(beta)
+    writeFileSync(join(beta, "beta.ts"), "export const beta = \"committed\"\n")
+    commitAll(beta)
+    writeFileSync(join(beta, "beta.ts"), "export const beta = \"uncommitted\"\n")
+    const alpha = join(ws, "alpha")
+    mkdirSync(alpha)
+    writeFileSync(join(alpha, "alpha.test.ts"), [
+      "import { expect, test } from \"bun:test\"",
+      "import { existsSync } from \"node:fs\"",
+      "import { beta } from \"../beta/beta.ts\"",
+      "test(\"sees the committed sibling and the declared input\", () => {",
+      "  expect(beta).toBe(\"committed\")",
+      "  expect(existsSync(new URL(\"../.mirror/pkg.tgz\", import.meta.url))).toBe(true)",
+      "})",
+      ""
+    ].join("\n"))
+    commitAll(alpha)
+    return workspace
+  }
+
+  const row = (inputs: ReadonlyArray<string>) => ({
+    repo: "ws/alpha",
+    kind: "library-cli",
+    // Install runs at the workspace root of the copy, so this path is relative to it.
+    config: { install: ["test -f .mirror/pkg.tgz"], test: ["bun test alpha.test.ts"] },
+    workspace: { root: "ws", inputs }
+  })
+
+  test("a member runs in a fresh copy of the workspace with its committed siblings and the declared input", async () => {
+    const { results } = await audit(makeWorkspace(), [row([".mirror"])])
+    expect(results[0]!.verdict).toBe("pass")
+    expect(results[0]!.notes).toContain("uncommitted changes in member beta are not in the fresh copy")
+    expect(results[0]!.notes.some((n) => n.startsWith("workspace: cloned") && n.includes("(alpha, beta)") && n.endsWith("checking alpha"))).toBe(true)
+    expect(results[0]!.notes).toContain("copied declared inputs from the local workspace checkout, not from git HEAD: .mirror")
+  })
+
+  test("an ignored path that the row does not declare is not in the copy", async () => {
+    const { results } = await audit(makeWorkspace(), [row([])])
+    expect(results[0]!.verdict).toBe("fail")
+    expect(results[0]!.reason).toContain("install")
+  })
+})
+
+describe("sweep issue", () => {
+  const rows: ReadonlyArray<SweepRow> = [
+    { repo: "a", kind: "app", verdict: "pass", reason: "ok", outputTail: [] },
+    { repo: "b", kind: "library-cli", verdict: "fail", reason: "test `bun test` exited 1", outputTail: ["x", "error | here", ""] },
+    { repo: "c", kind: "app", verdict: "skipped", reason: "exception: health URL unknown", outputTail: [] }
+  ]
+
+  test("the body lists each failing row with its last output line, and no passing or skipped row", () => {
+    const body = issueBody(rows, "2026-12-05T00:00:00.000Z")
+    expect(body).toContain("| b | fail | test 'bun test' exited 1 | error \\| here |")
+    expect(body).not.toContain("| a |")
+    expect(body).not.toContain("| c |")
+  })
+
+  test("one issue: update the open one, reopen a closed one, close it when nothing fails", () => {
+    expect(decideAction(rows, [], "t")._tag).toBe("Create")
+    expect(decideAction(rows, [{ number: 3, state: "CLOSED" }, { number: 7, state: "OPEN" }], "t")).toMatchObject({ _tag: "Update", number: 7, reopen: false })
+    expect(decideAction(rows, [{ number: 3, state: "CLOSED" }], "t")).toMatchObject({ _tag: "Update", number: 3, reopen: true })
+    const green = rows.filter((r) => r.verdict !== "fail")
+    expect(decideAction(green, [{ number: 7, state: "OPEN" }], "t")._tag).toBe("Close")
+    expect(decideAction(green, [{ number: 3, state: "CLOSED" }], "t")._tag).toBe("Nothing")
+  })
+})

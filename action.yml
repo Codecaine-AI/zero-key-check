@@ -1,0 +1,35 @@
+name: zero-key-check
+description: Run a repo with an empty env and no HOME secrets, and check it by repo kind.
+branding:
+  icon: lock
+  color: gray-dark
+inputs:
+  path:
+    description: The repo to check, relative to the workspace (or absolute).
+    required: false
+    default: .
+  kind:
+    description: app, library-cli, central-service or no-code. Empty means read zero-key.json.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+    - name: Install zero-key-check
+      shell: bash
+      working-directory: ${{ github.action_path }}
+      run: bun install --frozen-lockfile --production
+    - name: Zero-key check
+      shell: bash
+      env:
+        ZKC_PATH: ${{ inputs.path }}
+        ZKC_KIND: ${{ inputs.kind }}
+      run: |
+        case "$ZKC_PATH" in
+          /*) repo="$ZKC_PATH" ;;
+          *) repo="$GITHUB_WORKSPACE/$ZKC_PATH" ;;
+        esac
+        args=("$repo")
+        if [ -n "$ZKC_KIND" ]; then args+=(--kind "$ZKC_KIND"); fi
+        bun "$GITHUB_ACTION_PATH/src/cli.ts" "${args[@]}"

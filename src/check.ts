@@ -10,7 +10,7 @@ import { join, relative, resolve } from "node:path"
 import { Data, Effect, Option, Schema } from "effect"
 import { buildChildEnv, findNodes, type Host } from "./env.ts"
 import { OutputLog, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
-import { readScripts, silentStart, withoutScriptLines } from "./scripts.ts"
+import { allScriptLines, readScripts, silentStart, withoutScriptLines } from "./scripts.ts"
 import { KINDS, type Kind, type ZeroKeyConfig, ZeroKeyConfigJson } from "./schema.ts"
 
 export type Verdict = "pass" | "fail" | "port-busy" | "error"
@@ -307,7 +307,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
           return result("fail", `\`${running.command}\` still ran after ${CENTRAL_FAIL_FAST_MS / 1000} s with no keys; it must fail fast`)
         }
         if (code.value === 0) return result("fail", `\`${running.command}\` exited 0 with no keys; it must fail and name the missing key`)
-        const output = withoutScriptLines(own.text(), devCommands.at(-1)!.scriptLines)
+        const output = withoutScriptLines(own.text(), [...devCommands.flatMap((c) => c.scriptLines), ...allScriptLines(workDir)])
         const required = config?.requiredKeys ?? []
         const named = required.length > 0
           ? required.find((key) => new RegExp(`\\b${key}\\b`).test(output))

@@ -110,6 +110,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
 
   test.each([
     ["a multi-line start script names the key only in a comment", "central-multiline-script", "fail"],
+    ["the start script calls a second script that names the key only in a comment", "central-nested-script", "fail"],
     ["the service prints \"$ DEEPGRAM_API_KEY is required\"", "central-dollar-output", "pass"]
   ])("central-service verdict when %s", async (_case, fixture, verdict) => {
     const run = await runCli(fixtureRepo(fixture))

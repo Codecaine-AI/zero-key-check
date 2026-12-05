@@ -2,7 +2,7 @@
  * Start commands that run a package.json script. The check runs them in their silent form, so the
  * runner does not echo the script text into the log, and it knows the script text to strip.
  */
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { Option, Schema } from "effect"
 
@@ -71,9 +71,38 @@ export const silentStart = (command: string, scripts: Scripts): StartCommand => 
   return { command, scriptLines: [] }
 }
 
-/** `text` without each line that is, word for word, a line of the script. */
+/**
+ * The non-empty trimmed lines of every script in every package.json under `dir`, outside
+ * node_modules and .git. A start script can call another script, and bun echoes that inner
+ * script's text even under --silent, so the strip must know every script in the repo.
+ */
+export const allScriptLines = (dir: string): ReadonlyArray<string> => {
+  const lines: Array<string> = []
+  const walk = (at: string): void => {
+    for (const entry of readdirSync(at, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue
+      if (entry.isDirectory()) walk(join(at, entry.name))
+      else if (entry.isFile() && entry.name === "package.json") {
+        for (const script of Object.values(readScripts(at))) lines.push(...linesOf(script))
+      }
+    }
+  }
+  walk(dir)
+  return lines
+}
+
+/**
+ * `text` without each line that is, word for word, a line of a script. The runner echoes the
+ * first line of a script after "$ ", so a line also matches with that prefix removed.
+ */
 export const withoutScriptLines = (text: string, scriptLines: ReadonlyArray<string>): string => {
   if (scriptLines.length === 0) return text
   const script = new Set(scriptLines)
-  return text.split("\n").filter((line) => !script.has(line.trim())).join("\n")
+  return text
+    .split("\n")
+    .filter((line) => {
+      const trimmed = line.trim()
+      return !script.has(trimmed) && !(trimmed.startsWith("$ ") && script.has(trimmed.slice(2).trim()))
+    })
+    .join("\n")
 }

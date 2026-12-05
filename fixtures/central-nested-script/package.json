@@ -1,0 +1,6 @@
+{
+  "name": "central-nested-script",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "bun run serve", "serve": "# DEEPGRAM_API_KEY\nbun server.ts" }
+}

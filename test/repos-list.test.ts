@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { decideAction, issueBody, type SweepRow } from "../src/sweep.ts"
+
+const SWEEP = join(import.meta.dir, "..", "scripts", "sweep.ts")
 
 const ROOT = join(import.meta.dir, "..")
 const CLI = join(ROOT, "src", "cli.ts")
@@ -39,10 +41,10 @@ interface Row {
 }
 
 /** Write repos.json in `workspace` and run the audit over it. */
-const audit = async (workspace: string, rows: ReadonlyArray<unknown>) => {
+const audit = async (workspace: string, rows: ReadonlyArray<unknown>, ...extra: Array<string>) => {
   const file = join(workspace, "repos.json")
   writeFileSync(file, JSON.stringify({ rows }))
-  const child = Bun.spawn(["bun", CLI, "--audit", file, "--workspace", workspace, "--json"], { cwd: WORK, stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn(["bun", CLI, "--audit", file, "--workspace", workspace, "--json", ...extra], { cwd: WORK, stdout: "pipe", stderr: "pipe" })
   const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
   return { exitCode, results: (JSON.parse(stdout) as { results: ReadonlyArray<Row> }).results }
 }
@@ -140,6 +142,19 @@ describe("workspace member copy", () => {
     expect(results[0]!.notes).toContain("copied declared inputs from the local workspace checkout, not from git HEAD: .mirror")
   })
 
+  test("with --ref origin-default, the workspace and each member are copied at their fetched default branch", async () => {
+    const workspace = makeWorkspace()
+    const ws = join(workspace, "ws")
+    // origin/main is the committed state; then beta's local HEAD moves past it with a change alpha's test rejects.
+    for (const dir of [ws, join(ws, "alpha"), join(ws, "beta")]) git(dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(join(ws, "beta"), "commit", "-q", "-am", "local only")
+    const atHead = await audit(workspace, [row([".mirror"])])
+    expect(atHead.results[0]!.verdict).toBe("fail")
+    const atOrigin = await audit(workspace, [row([".mirror"])], "--ref", "origin-default")
+    expect(atOrigin.results[0]!.verdict).toBe("pass")
+    expect(atOrigin.results[0]!.notes.some((n) => n.startsWith("member beta: checked origin/main at "))).toBe(true)
+  })
+
   test("an ignored path that the row does not declare is not in the copy", async () => {
     const { results } = await audit(makeWorkspace(), [row([])])
     expect(results[0]!.verdict).toBe("fail")
@@ -169,4 +184,54 @@ describe("sweep issue", () => {
     expect(decideAction(green, [{ number: 7, state: "OPEN" }], "t")._tag).toBe("Close")
     expect(decideAction(green, [{ number: 3, state: "CLOSED" }], "t")._tag).toBe("Nothing")
   })
+
+  const busy: SweepRow = { repo: "d", kind: "app", verdict: "port-busy", reason: "http://127.0.0.1:4888/ already answers", outputTail: [] }
+
+  test("a run with a not-checked row never closes the issue, and leaves its state as it is", () => {
+    const green = rows.filter((r) => r.verdict !== "fail")
+    expect(decideAction([...green, busy], [{ number: 7, state: "OPEN" }], "t")).toMatchObject({ _tag: "Incomplete", notChecked: [busy] })
+    expect(decideAction([busy], [{ number: 3, state: "CLOSED" }], "t")._tag).toBe("Incomplete")
+  })
+
+  test("with failures, the body lists not-checked rows under Not checked", () => {
+    const body = issueBody([...rows, busy], "t")
+    expect(body).toContain("Not checked")
+    expect(body).toContain("| d | port-busy | http://127.0.0.1:4888/ already answers |")
+  })
+})
+
+describe("weekly sweep", () => {
+  test("with only /usr/bin:/bin on PATH, it fetches each checkout, audits the fetched default branch, and reports a failed fetch as error", async () => {
+    const workspace = mkdtempSync(join(WORK, "sweep-"))
+    // origin: its first commit fails; the checkout clones it; then origin gets the fix.
+    const upstream = repoAt(workspace, "upstream", "clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))
+    git(workspace, "clone", "-q", upstream, "lib")
+    const local = join(workspace, "lib")
+    writeFileSync(join(upstream, "add.ts"), "export const add = (a: number, b: number): number => a + b\n")
+    git(upstream, "commit", "-q", "-am", "fix")
+    const localHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: local, encoding: "utf8" }).stdout
+    // A checkout whose origin is gone.
+    git(workspace, "clone", "-q", upstream, "lost")
+    git(join(workspace, "lost"), "remote", "set-url", "origin", join(workspace, "no-such-origin"))
+    const list = join(workspace, "list.json")
+    writeFileSync(list, JSON.stringify({ rows: [{ repo: "lib", kind: "library-cli" }, { repo: "lost", kind: "library-cli" }] }))
+    const home = mkdtempSync(join(WORK, "home-"))
+
+    const child = Bun.spawn([process.execPath, SWEEP, "--out", join(workspace, "out"), "--repos", list, "--workspace", workspace, "--dry-run"], {
+      cwd: WORK,
+      env: { PATH: "/usr/bin:/bin", HOME: home },
+      stdout: "pipe",
+      stderr: "pipe"
+    })
+    const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+    expect(stderr).not.toContain("Executable not found")
+    expect(exitCode).toBe(0)
+    const latest = JSON.parse(readFileSync(join(workspace, "out", "latest.json"), "utf8")) as { results: ReadonlyArray<Row> }
+    expect(latest.results.map((r) => [r.repo, r.verdict])).toEqual([["lib", "pass"], ["lost", "error"]])
+    expect(latest.results[0]!.notes.some((n) => n.startsWith("repo: checked origin/HEAD at "))).toBe(true)
+    expect(latest.results[1]!.reason).toContain("git fetch origin failed")
+    expect(stdout).toContain("| lost | error |")
+    // The local checkout is never moved.
+    expect(spawnSync("git", ["rev-parse", "HEAD"], { cwd: local, encoding: "utf8" }).stdout).toBe(localHead)
+  }, 60_000)
 })

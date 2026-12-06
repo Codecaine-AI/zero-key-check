@@ -73,7 +73,7 @@ An empty list for a step that the kind runs (for example `"test": []` on a libra
 ## The central list: `repos.json`
 
 `repos.json` at this repo's root names every in-scope repo. There is no per-repo CI gate; a weekly sweep checks the list.
-Per-PR CI stays only in knowledge-system, token-gateway and transcriber.
+Per-PR CI stays only in knowledge-system and transcriber. token-gateway has no per-PR caller, by design: its row is an exception.
 
 ```json
 {
@@ -110,8 +110,9 @@ The env rules do not change: no `.env` files, and the empty child environment.
 
 `scripts/sweep.ts` runs the audit on `repos.json`, writes the JSON result to a folder, and keeps one GitHub issue in Codecaine-AI/zero-key-check, "Zero-key sweep: failing repos", up to date:
 
-- Fail or error rows: it opens the issue, or updates (and reopens) the one that exists. The body lists each row's repo, verdict, reason and last output line.
-- No fail or error rows: it closes the open issue with a comment.
+- Fail or error rows: it opens the issue, or updates (and reopens) the one that exists. The body lists each row's repo, verdict, reason and last output line, and each not-checked row under "Not checked".
+- No fail or error rows, but a row was not checked (`port-busy`): the run is incomplete. It leaves the issue as it is and prints that the run was incomplete.
+- No fail or error rows, and every row checked: it closes the open issue with a comment.
 
 ```sh
 bun scripts/sweep.ts --out ~/.local/state/zero-key-sweep            # run the audit, then open, update or close the issue
@@ -119,8 +120,12 @@ bun scripts/sweep.ts --out /tmp/zks --dry-run                        # print the
 bun scripts/sweep.ts --out /tmp/zks --repos other.json --workspace ~/workspace
 ```
 
-`gh` runs with the caller's environment and auth. Only the checked repos run with the empty environment.
-Pull each repo before the sweep if it must check the newest commits: the check clones each local checkout's HEAD.
+`gh` and `git fetch` run with the caller's environment and auth. Only the checked repos run with the empty environment.
+
+Refresh: before the audit, the sweep runs `git fetch --quiet origin` in each row's checkout, and in the workspace repo and each member for a `workspace` row.
+The audit then runs with `--ref origin-default`: each fresh copy checks out the fetched default branch (`origin/HEAD`, else `origin/main`, else `origin/master`), not the local HEAD.
+The sweep never changes, pulls or resets a local checkout. A row whose fetch fails is not audited, and reports `error` with the reason.
+The sweep starts the audit with its own Bun (`process.execPath`), so it does not need `bun` on PATH.
 
 ### Weekly timer on dev-01 (systemd user units)
 
@@ -136,6 +141,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# systemd gives user units a minimal PATH. The sweep and its checks need bun, node, git and gh.
+# On dev-01 (checked 2026-12-05): bun in ~/.bun/bin, gh in /usr/local/bin (both also linked in ~/.local/bin),
+# node 22 and git in /usr/bin. ~/.cargo/bin is for Rust rows (annotator); dev-01 has no cargo yet.
+Environment=PATH=%h/.bun/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=%h/workspace/codebases/codecaine/tools/zero-key-check
 ExecStart=%h/.bun/bin/bun scripts/sweep.ts --out %h/.local/state/zero-key-sweep
 TimeoutStartSec=6h

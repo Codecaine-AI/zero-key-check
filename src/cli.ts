@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Config, Console, Data, Effect, Option, Runtime, Schema } from "effect"
-import { checkRepo, type CheckResult, skippedResult } from "./check.ts"
+import { checkRepo, type CheckResult, type Ref, REFS, skippedResult } from "./check.ts"
 import { bunDir, type Host } from "./env.ts"
 import { exitCodeFor, formatResult, formatTable } from "./report.ts"
 import { AuditFileJson, Kind, KINDS } from "./schema.ts"
@@ -25,6 +25,8 @@ Run a repo with an empty env and no HOME secrets, and check it by its kind.
   --audit <repos.json>  Check each row of { rows: [{ repo, kind, config, exception, workspace }] },
                         repo relative to the workspace (an older { rows: [{ repo, kind }] } file works too)
   --workspace <dir>     The root that audit rows are relative to (default: ~/workspace)
+  --ref <ref>           What a fresh copy checks out: head (default) or origin-default, the fetched
+                        default branch (origin/HEAD). It never fetches; fetch first
   --json                Print a machine-readable result
   --central-window-ms <ms>  The central-service window per run (default 30000; for tests)
   -h, --help            Print this help
@@ -48,6 +50,7 @@ interface Args {
   readonly audit: string | undefined
   readonly workspace: string | undefined
   readonly json: boolean
+  readonly ref: Ref | undefined
   readonly help: boolean
   readonly centralWindowMs: number | undefined
 }
@@ -60,6 +63,7 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
     let workspace: string | undefined
     let inPlace = false
     let json = false
+    let ref: Ref | undefined
     let help = false
     let centralWindowMs: number | undefined
     for (let i = 0; i < argv.length; i++) {
@@ -78,6 +82,13 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
           centralWindowMs = ms
           break
         }
+        case "--ref": {
+          const text = value()
+          const found = REFS.find((r) => r === text)
+          if (!found) return yield* new UsageError({ message: `--ref needs one of: ${REFS.join(", ")}` })
+          ref = found
+          break
+        }
         case "--in-place": inPlace = true; break
         case "--json": json = true; break
         case "-h": case "--help": help = true; break
@@ -86,8 +97,9 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
           positional.push(arg)
       }
     }
+    if (ref === "origin-default" && inPlace) return yield* new UsageError({ message: "--ref origin-default needs a fresh copy; drop --in-place" })
     if (positional.length > 1) return yield* new UsageError({ message: `one repo-dir only, got: ${positional.join(" ")}` })
-    return { repoDir: positional[0] ?? ".", kind, inPlace, audit, workspace, json, help, centralWindowMs }
+    return { repoDir: positional[0] ?? ".", kind, inPlace, audit, workspace, json, ref, help, centralWindowMs }
   })
 
 const optional = (name: string) => Config.String(name).pipe(Config.option, Config.map(Option.getOrUndefined))
@@ -125,7 +137,10 @@ const program = Effect.gen(function*() {
   if (args.help) return yield* Console.log(USAGE)
   const kind = yield* decodeKind(args.kind)
   const host = yield* readHost
-  const windowOption = args.centralWindowMs === undefined ? {} : { centralWindowMs: args.centralWindowMs }
+  const windowOption = {
+    ...(args.centralWindowMs === undefined ? {} : { centralWindowMs: args.centralWindowMs }),
+    ...(args.ref === undefined ? {} : { ref: args.ref })
+  }
   const say = (text: string) => (args.json ? Effect.void : Console.log(text))
 
   let results: Array<CheckResult>

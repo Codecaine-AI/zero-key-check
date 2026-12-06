@@ -15,6 +15,9 @@ import { KINDS, type Kind, MembersFileJson, type RowConfig, type ZeroKeyConfig, 
 
 export type Verdict = "pass" | "fail" | "port-busy" | "error" | "skipped"
 export type Mode = "fresh-copy" | "in-place"
+/** What a fresh copy checks out: the local HEAD, or the fetched default branch (origin/HEAD). */
+export type Ref = "head" | "origin-default"
+export const REFS: ReadonlyArray<Ref> = ["head", "origin-default"]
 
 export interface CheckResult {
   readonly repo: string
@@ -48,6 +51,8 @@ export interface CheckOptions {
   /** Run the repo inside a fresh copy of this meta-workspace. */
   readonly workspace?: WorkspaceCopy | undefined
   readonly inPlace: boolean
+  /** What a fresh copy checks out. Defaults to `head`. The check never fetches: the caller does. */
+  readonly ref?: Ref | undefined
   /** How the repo is named in the result. Defaults to the absolute path. */
   readonly label?: string
   /** How long each central-service run gets. Defaults to CENTRAL_WINDOW_MS. Tests set it lower. */
@@ -197,6 +202,29 @@ export const skippedResult = (label: string, kind: Kind | undefined, reason: str
 
 type Git = ReturnType<typeof gitRunner>
 
+/**
+ * The commit to check out in the copy of the local checkout `dir`: undefined for `head`, else the fetched
+ * default branch. origin/HEAD first; a checkout with no origin/HEAD falls back to origin/main, then origin/master.
+ */
+const refCommit = (git: Git, dir: string, ref: Ref | undefined, notes: Array<string>, what: string) =>
+  Effect.gen(function*() {
+    if (ref !== "origin-default") return undefined
+    for (const name of ["origin/HEAD", "origin/main", "origin/master"]) {
+      const sha = git(dir, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]).stdout.trim()
+      if (sha) {
+        notes.push(`${what}: checked ${name} at ${sha.slice(0, 12)}, not the local HEAD`)
+        return sha
+      }
+    }
+    return yield* new CheckError({ reason: `${dir} has no fetched default branch (origin/HEAD, origin/main or origin/master). Run \`git fetch origin\` there` })
+  })
+
+/** Move a fresh clone to `sha`, detached. */
+const checkoutCommit = (git: Git, dest: string, sha: string, what: string) =>
+  git(dest, ["checkout", "--quiet", "--detach", sha]).status === 0
+    ? Effect.void
+    : Effect.fail(new CheckError({ reason: `cannot check out ${sha.slice(0, 12)} in the copy of ${what}` }))
+
 /** A fresh copy: the dir that was cloned into, and the repo's subdir inside it. */
 interface Copy {
   readonly scanRoot: string
@@ -206,7 +234,7 @@ interface Copy {
 }
 
 /** Clone the repo's git toplevel HEAD into `dest`. A project in a monorepo subdir works in the same subdir of the clone. */
-const repoCopy = (git: Git, repoDir: string, dest: string, notes: Array<string>) =>
+const repoCopy = (git: Git, repoDir: string, dest: string, notes: Array<string>, ref: Ref | undefined) =>
   Effect.gen(function*() {
     if (git(repoDir, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() !== "true") {
       return yield* new CheckError({ reason: `${repoDir} is not a git repo. Commit it, or pass --in-place` })
@@ -215,8 +243,10 @@ const repoCopy = (git: Git, repoDir: string, dest: string, notes: Array<string>)
     if (!top) return yield* new CheckError({ reason: `cannot find the git toplevel of ${repoDir}` })
     const subdir = relative(realpathSync(top), realpathSync(repoDir))
     if (git(repoDir, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes are not in the fresh copy")
+    const sha = yield* refCommit(git, top, ref, notes, "repo")
     const clone = git(dirname(dest), ["clone", "--quiet", "--local", "--no-hardlinks", top, dest])
     if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
+    if (sha) yield* checkoutCommit(git, dest, sha, top)
     if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
     if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
     const copy: Copy = { scanRoot: dest, subdir, top }
@@ -228,7 +258,7 @@ const repoCopy = (git: Git, repoDir: string, dest: string, notes: Array<string>)
  * `members.json` from the member's local checkout, then copy each declared input from the local checkout.
  * Members are shallow clones of HEAD (`--depth 1` over file://), so a member with a large history copies only its tree.
  */
-const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest: string, notes: Array<string>) =>
+const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest: string, notes: Array<string>, ref: Ref | undefined) =>
   Effect.gen(function*() {
     if (!existsSync(workspace.root)) return yield* new CheckError({ reason: `workspace ${workspace.root} does not exist` })
     const wsRoot = realpathSync(workspace.root)
@@ -238,8 +268,10 @@ const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest
     const subdir = relative(wsRoot, realpathSync(repoDir))
     if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its workspace ${wsRoot}` })
     if (git(wsRoot, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes in the workspace repo are not in the fresh copy")
+    const wsSha = yield* refCommit(git, wsRoot, ref, notes, "workspace")
     const clone = git(dirname(dest), ["clone", "--quiet", "--local", "--no-hardlinks", wsRoot, dest])
     if (clone.status !== 0) return yield* new CheckError({ reason: `git clone of the workspace failed: ${clone.stderr.trim()}` })
+    if (wsSha) yield* checkoutCommit(git, dest, wsSha, wsRoot)
 
     const membersFile = join(dest, "members.json")
     if (!existsSync(membersFile)) return yield* new CheckError({ reason: `the workspace ${wsRoot} has no committed members.json` })
@@ -255,11 +287,18 @@ const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest
       }
       if (existsSync(target)) return yield* new CheckError({ reason: `workspace member ${member.dir} is tracked in the workspace repo; it must be a separate repo` })
       if (git(source, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push(`uncommitted changes in member ${member.dir} are not in the fresh copy`)
-      const run = git(dest, ["clone", "--quiet", "--no-local", "--depth", "1", pathToFileURL(source).href, target])
+      const sha = yield* refCommit(git, source, ref, notes, `member ${member.dir}`)
+      const run = git(dest, ["clone", "--quiet", "--no-local", "--depth", "1", ...(sha ? ["--no-checkout"] : []), pathToFileURL(source).href, target])
       if (run.status !== 0) return yield* new CheckError({ reason: `git clone of member ${member.dir} failed: ${run.stderr.trim()}` })
+      if (sha) {
+        // A shallow clone holds only the source's HEAD. Fetch the default-branch commit, then check it out.
+        const fetch = git(target, ["fetch", "--quiet", "--depth", "1", "origin", sha])
+        if (fetch.status !== 0) return yield* new CheckError({ reason: `cannot copy ${sha.slice(0, 12)} of member ${member.dir}: ${fetch.stderr.trim()}` })
+        yield* checkoutCommit(git, target, sha, `member ${member.dir}`)
+      }
       cloned.push(member.dir)
     }
-    notes.push(`workspace: cloned ${wsRoot} and its members (${cloned.join(", ")}) at HEAD${subdir ? `, checking ${subdir}` : ""}`)
+    notes.push(`workspace: cloned ${wsRoot} and its members (${cloned.join(", ")}) at ${ref === "origin-default" ? "the fetched default branch" : "HEAD"}${subdir ? `, checking ${subdir}` : ""}`)
 
     for (const input of workspace.inputs) {
       const source = join(wsRoot, input)
@@ -345,8 +384,8 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     let installDir = repoDir
     if (!options.inPlace) {
       const copy = options.workspace
-        ? yield* workspaceCopy(git, repoDir, options.workspace, join(root, "repo"), notes)
-        : yield* repoCopy(git, repoDir, join(root, "repo"), notes)
+        ? yield* workspaceCopy(git, repoDir, options.workspace, join(root, "repo"), notes, options.ref)
+        : yield* repoCopy(git, repoDir, join(root, "repo"), notes, options.ref)
       scanRoot = copy.scanRoot
       workDir = join(scanRoot, copy.subdir)
       installDir = options.workspace ? scanRoot : workDir

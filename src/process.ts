@@ -162,15 +162,16 @@ export const probe = (url: string): Effect.Effect<number | undefined> =>
   )
 
 /**
- * Whether a listener on another address holds the port of `url`. A server that binds only a non-loopback
- * address (such as a Tailscale IP) does not answer the loopback health URL, but an app that binds every
- * address still fails with EADDRINUSE. So try to bind the port on every address, then let it go at once.
+ * Whether another listener holds the socket the app needs: the host and port of its health URL.
+ * A server that does not answer HTTP (or answers only on another path) still makes the app fail with EADDRINUSE.
+ * So try to bind that host and port, then let it go at once. A listener on another address does not count.
  */
-export const portHeld = (url: string): Effect.Effect<boolean> =>
+export const portHeld = (url: URL): Effect.Effect<boolean> =>
   Effect.callback<boolean>((resume) => {
-    const { port, protocol } = new URL(url)
-    const number = Number(port || (protocol === "https:" ? 443 : 80))
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80))
+    // URL keeps an IPv6 host in brackets; listen wants it bare.
+    const host = url.hostname.replace(/^\[(.*)\]$/, "$1")
     const server = createServer()
     server.once("error", (error: NodeJS.ErrnoException) => resume(Effect.succeed(error.code === "EADDRINUSE")))
-    server.listen({ port: number, host: "0.0.0.0", exclusive: true }, () => server.close(() => resume(Effect.succeed(false))))
+    server.listen({ port, host, exclusive: true }, () => server.close(() => resume(Effect.succeed(false))))
   })

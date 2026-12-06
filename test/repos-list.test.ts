@@ -255,6 +255,25 @@ describe("weekly sweep", () => {
     expect(spawnSync("git", ["rev-parse", "HEAD"], { cwd: local, encoding: "utf8" }).stdout).toBe(localHead)
   }, 60_000)
 
+  test("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {
+    const workspace = mkdtempSync(join(WORK, "sweep-platform-"))
+    // No checkout exists for the row: a fetch would fail.
+    const other = process.platform === "linux" ? "darwin" : "linux"
+    const list = join(workspace, "list.json")
+    writeFileSync(list, JSON.stringify({ rows: [{ repo: "mac-only", kind: "library-cli", platforms: [other] }] }))
+    const child = Bun.spawn([process.execPath, SWEEP, "--out", join(workspace, "out"), "--repos", list, "--workspace", workspace, "--dry-run"], {
+      cwd: WORK,
+      env: { PATH: "/usr/bin:/bin", HOME: mkdtempSync(join(WORK, "home-")) },
+      stdout: "pipe",
+      stderr: "pipe"
+    })
+    const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited])
+    expect(exitCode).toBe(0)
+    expect(stderr).not.toContain("git fetch")
+    const latest = JSON.parse(readFileSync(join(workspace, "out", "latest.json"), "utf8")) as { results: ReadonlyArray<Row> }
+    expect(latest.results.map((r) => [r.repo, r.verdict, r.reason])).toEqual([["mac-only", "skipped", `platform: runs only on ${other}`]])
+  }, 60_000)
+
   test("it fetches the workspace members that the fetched members.json names, and reports a named member with no checkout as error", async () => {
     const workspace = mkdtempSync(join(WORK, "sweep-ws-"))
     const up = join(workspace, "up")

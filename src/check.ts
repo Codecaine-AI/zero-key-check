@@ -437,12 +437,16 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     if (chosen === "app" && !commands.desktop && !health) {
       return yield* new CheckError({ reason: `kind app needs a health URL. Add "health": {"url": "http://localhost:<port>"} to zero-key.json or the repos.json row config` })
     }
+    const healthUrl = health && URL.parse(health.url)
+    if (health && (!healthUrl || !["http:", "https:"].includes(healthUrl.protocol))) {
+      return yield* new CheckError({ reason: `the health URL ${JSON.stringify(health.url)} is not a valid http or https URL` })
+    }
     const busy = health ? yield* probe(health.url) : undefined
     if (health && busy !== undefined && chosen !== "library-cli" && !commands.desktop) {
       return result("port-busy", `${health.url} already answers (HTTP ${busy}); not started, because something else serves it`)
     }
-    if (health && chosen === "app" && !commands.desktop && (yield* portHeld(health.url))) {
-      return result("port-busy", `the port of ${health.url} is held by a listener on another address; not started, because something else serves it`)
+    if (health && healthUrl && chosen === "app" && !commands.desktop && (yield* portHeld(healthUrl))) {
+      return result("port-busy", `the host and port of ${health.url} are held by another listener; not started, because something else serves it`)
     }
 
     if (!options.inPlace) {

@@ -2,9 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
+import { type AddressInfo, createServer, type Server } from "node:net"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
+import { Effect } from "effect"
 import { ALLOWED_ENV_NAMES, pickNode, type NodeCandidate } from "../src/env.ts"
+import { portHeld } from "../src/process.ts"
 
 const ROOT = join(import.meta.dir, "..")
 const CLI = join(ROOT, "src", "cli.ts")
@@ -238,17 +241,57 @@ test("an app whose health URL already answers is reported port-busy, not started
   }
 })
 
-test("a listener on another address that holds the app's port makes the row port-busy, and it keeps running", async () => {
-  // A raw TCP listener on every address that never answers HTTP: the health probe gets no answer, but the port is taken.
-  const other = Bun.listen({ hostname: "0.0.0.0", port: 47811, socket: { data: () => {} } })
+test("a listener on the health URL's host and port that never answers HTTP makes the row port-busy, and it keeps running", async () => {
+  // A raw TCP listener on the app's own address: the health probe gets no answer, but the app could not bind.
+  const other = Bun.listen({ hostname: "127.0.0.1", port: 47811, socket: { data: () => {} } })
   try {
     const run = await runCli(fixtureRepo("clean-app"))
     expect(run.json.verdict).toBe("port-busy")
-    expect(run.json.reason).toContain("held by a listener on another address")
+    expect(run.json.reason).toContain("are held by another listener")
   } finally {
     other.stop(true)
   }
 }, 30_000)
+
+describe("portHeld binds the host and port of the health URL", () => {
+  /** A raw TCP listener on `host`, on a port the OS picks. */
+  const listenOn = (host: string) =>
+    new Promise<Server>((resolve, reject) => {
+      const server = createServer()
+      server.once("error", reject)
+      server.listen({ host, port: 0, exclusive: true }, () => resolve(server))
+    })
+  const portOf = (server: Server) => (server.address() as AddressInfo).port
+
+  test("a listener on the same address holds it", async () => {
+    const other = await listenOn("127.0.0.1")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://127.0.0.1:${portOf(other)}/`)))).toBe(true)
+    } finally {
+      other.close()
+    }
+  })
+
+  test("a listener on another address does not hold it", async () => {
+    const other = await listenOn("127.0.0.1")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://[::1]:${portOf(other)}/`)))).toBe(false)
+    } finally {
+      other.close()
+    }
+  })
+})
+
+test("a malformed health URL fails only its row with an error, and the other rows still run", async () => {
+  const workspace = mkdtempSync(join(WORK, "workspace-"))
+  cpSync(fixtureRepo("clean-app", (dir) => rmSync(join(dir, "zero-key.json"))), join(workspace, "bad-url"), { recursive: true })
+  cpSync(fixtureRepo("clean-lib"), join(workspace, "lib"), { recursive: true })
+  const audit = join(workspace, "audit.json")
+  writeFileSync(audit, JSON.stringify({ rows: [{ repo: "bad-url", config: { kind: "app", health: { url: "http://127.0.0.1:notaport/" } } }, { repo: "lib", kind: "library-cli" }] }))
+  const run = await runCli("--audit", audit, "--workspace", workspace)
+  expect(run.json.results!.map((r) => [r.repo, r.verdict])).toEqual([["bad-url", "error"], ["lib", "pass"]])
+  expect(run.json.results![0]!.reason).toContain("not a valid http or https URL")
+})
 
 test("--ref origin-default checks out the fetched default branch of a shallow checkout", async () => {
   const upstream = fixtureRepo("clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))

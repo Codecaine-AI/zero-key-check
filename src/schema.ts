@@ -85,3 +85,7 @@ export type AuditFile = typeof AuditFile.Type
 
 export const ZeroKeyConfigJson = Schema.fromJsonString(ZeroKeyConfig)
 export const AuditFileJson = Schema.fromJsonString(AuditFile)
+
+/** Whether a row runs on `platform`. A row with no `platforms` runs everywhere. The audit and the sweep share it. */
+export const runsOn = (row: AuditRow, platform: string): boolean =>
+  !row.platforms || (row.platforms as ReadonlyArray<string>).includes(platform)

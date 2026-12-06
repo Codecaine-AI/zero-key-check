@@ -18,6 +18,8 @@ export type Mode = "fresh-copy" | "in-place"
 /** What a fresh copy checks out: the local HEAD, or the fetched default branch (origin/HEAD). */
 export type Ref = "head" | "origin-default"
 export const REFS: ReadonlyArray<Ref> = ["head", "origin-default"]
+/** The refs `--ref origin-default` tries, in order. The sweep reads the fetched members.json from the same ref. */
+export const DEFAULT_BRANCH_REFS: ReadonlyArray<string> = ["origin/HEAD", "origin/main", "origin/master"]
 
 export interface CheckResult {
   readonly repo: string
@@ -209,7 +211,7 @@ type Git = ReturnType<typeof gitRunner>
 const refCommit = (git: Git, dir: string, ref: Ref | undefined, notes: Array<string>, what: string) =>
   Effect.gen(function*() {
     if (ref !== "origin-default") return undefined
-    for (const name of ["origin/HEAD", "origin/main", "origin/master"]) {
+    for (const name of DEFAULT_BRANCH_REFS) {
       const sha = git(dir, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]).stdout.trim()
       if (sha) {
         notes.push(`${what}: checked ${name} at ${sha.slice(0, 12)}, not the local HEAD`)

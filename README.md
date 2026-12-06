@@ -123,9 +123,9 @@ bun scripts/sweep.ts --out /tmp/zks --repos other.json --workspace ~/workspace
 
 `gh` and `git fetch` run with the caller's environment and auth. Only the checked repos run with the empty environment.
 
-Refresh: before the audit, the sweep runs `git fetch --quiet origin` in each row's checkout, and in the workspace repo and each member for a `workspace` row.
+Refresh: before the audit, the sweep runs `git fetch --quiet origin` in each row's checkout. For a `workspace` row, it fetches the workspace repo first, then each member that the fetched `members.json` names, so it refreshes the same members the audit copies.
 The audit then runs with `--ref origin-default`: each fresh copy checks out the fetched default branch (`origin/HEAD`, else `origin/main`, else `origin/master`), not the local HEAD.
-The sweep never changes, pulls or resets a local checkout. A row whose fetch fails is not audited, and reports `error` with the reason.
+The sweep never changes, pulls or resets a local checkout. A row whose fetch fails, or whose fetched `members.json` names a member with no local checkout, is not audited, and reports `error` with the reason.
 The sweep starts the audit with its own Bun (`process.execPath`), so it does not need `bun` on PATH.
 
 ### Weekly timer on dev-01 (systemd user units)

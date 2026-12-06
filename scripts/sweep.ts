@@ -6,15 +6,17 @@
  * updates or closes the one GitHub issue "Zero-key sweep: failing repos". gh runs with the caller's
  * environment and auth. Only the checked repos run with the empty environment (the audit does that).
  *
- * Before the audit, it runs `git fetch --quiet origin` in each row's checkout (and each workspace member),
- * with the caller's environment, and the audit checks the fetched default branch (`--ref origin-default`).
- * It never changes, pulls or resets a local checkout. A row whose fetch fails is not audited: it reports `error`.
+ * Before the audit, it runs `git fetch --quiet origin` in each row's checkout (for a workspace row: the
+ * workspace repo, then each member that the fetched members.json names), with the caller's environment, and the audit checks the fetched default branch (`--ref origin-default`).
+ * It never changes, pulls or resets a local checkout. A row whose fetch fails, or whose fetched members.json
+ * names a member with no local checkout, is not audited: it reports `error`.
  */
 import { BunRuntime } from "@effect/platform-bun"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Console, Data, Effect, Runtime, Schema } from "effect"
+import { DEFAULT_BRANCH_REFS } from "../src/check.ts"
 import { type AuditRow, AuditFileJson, MembersFileJson } from "../src/schema.ts"
 import { AuditOutputJson, decideAction, type ExistingIssue, ISSUE_REPO, ISSUE_TITLE } from "../src/sweep.ts"
 
@@ -66,14 +68,31 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
     return { out: resolve(out), repos: resolve(repos), workspace: workspace && resolve(workspace), dryRun }
   })
 
-/** The local checkouts a row's fresh copy is cloned from: the repo, or the workspace repo and each member. */
-const rowCheckouts = (row: AuditRow, workspace: string): ReadonlyArray<string> => {
-  if (!row.workspace) return [join(workspace, row.repo)]
-  const root = join(workspace, row.workspace.root)
-  const membersFile = join(root, "members.json")
-  if (!existsSync(membersFile)) return [root]
-  const members = Schema.decodeUnknownOption(MembersFileJson)(readFileSync(membersFile, "utf8"))
-  return [root, ...(members._tag === "Some" ? members.value.map((m) => join(root, m.dir)) : [])]
+/** The commit of `dir`'s fetched default branch: the same ref the audit's `--ref origin-default` resolves. */
+const fetchedDefault = (dir: string): string | undefined => {
+  for (const name of DEFAULT_BRANCH_REFS) {
+    const run = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--verify", "--quiet", `${name}^{commit}`], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+    const sha = run.stdout.toString().trim()
+    if (run.exitCode === 0 && sha) return sha
+  }
+  return undefined
+}
+
+/** The members in `members.json` at the fetched default branch of the workspace root. Empty when there is no such file or it is invalid; the audit reports that. */
+const fetchedMembers = (root: string): ReadonlyArray<{ readonly dir: string }> => {
+  const sha = fetchedDefault(root)
+  if (!sha) return []
+  const show = Bun.spawnSync(["git", "-C", root, "show", `${sha}:members.json`], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+  if (show.exitCode !== 0) return []
+  const members = Schema.decodeUnknownOption(MembersFileJson)(show.stdout.toString())
+  return members._tag === "Some" ? members.value : []
+}
+
+/** True when `dir` is the toplevel of its own git checkout. */
+const isCheckout = (dir: string) => {
+  if (!existsSync(dir)) return false
+  const run = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--show-toplevel"], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+  return run.exitCode === 0 && run.stdout.toString().trim() === realpathSync(dir)
 }
 
 /** `git fetch --quiet origin` in `dir` with the caller's environment. The reason on failure, else undefined. */
@@ -86,14 +105,39 @@ const fetchOrigin = (dir: string) =>
     return `git fetch origin failed in ${dir} (exit ${exitCode})${last ? `: ${last}` : ""}`
   }).pipe(Effect.catchDefect((cause) => Effect.succeed(`git fetch origin failed in ${dir}: ${String(cause)}`)))
 
-/** The result of a row the sweep did not audit, because its fetch failed. The same shape as a CheckResult. */
+/**
+ * Fetch each local checkout that a row's fresh copy is cloned from, once per dir (`fetched` caches the result).
+ * A workspace row fetches the workspace root first, then each member that the FETCHED `members.json` names,
+ * so the sweep refreshes the same members the audit copies. The reason the row cannot be audited, else undefined.
+ */
+const refreshRow = (row: AuditRow, workspace: string, fetched: Map<string, string | undefined>) =>
+  Effect.gen(function*() {
+    const once = (dir: string) =>
+      Effect.gen(function*() {
+        if (!fetched.has(dir)) fetched.set(dir, yield* fetchOrigin(dir))
+        return fetched.get(dir)
+      })
+    if (!row.workspace) return yield* once(join(workspace, row.repo))
+    const root = join(workspace, row.workspace.root)
+    const rootFailure = yield* once(root)
+    if (rootFailure !== undefined) return rootFailure
+    for (const member of fetchedMembers(root)) {
+      const dir = join(root, member.dir)
+      if (!isCheckout(dir)) return `workspace member ${member.dir} is named in the fetched members.json of ${root} but has no local git checkout at ${dir}`
+      const failure = yield* once(dir)
+      if (failure !== undefined) return failure
+    }
+    return undefined
+  })
+
+/** The result of a row the sweep did not audit, because its refresh failed. The same shape as a CheckResult. */
 const fetchErrorResult = (row: AuditRow, reason: string) => ({
   repo: row.repo,
   kind: row.config?.kind ?? row.kind ?? null,
   mode: "fresh-copy" as const,
   verdict: "error" as const,
   reason,
-  notes: ["not audited: the fetch before the audit failed"],
+  notes: ["not audited: the refresh before the audit failed"],
   steps: [],
   outputTail: [],
   durationMs: 0
@@ -156,14 +200,8 @@ const program = Effect.gen(function*() {
   const fetchErrors = new Map<number, string>()
   for (const [index, row] of list.rows.entries()) {
     if (row.exception || (row.config?.kind ?? row.kind) === "no-code") continue
-    for (const dir of rowCheckouts(row, workspace)) {
-      if (!fetched.has(dir)) fetched.set(dir, yield* fetchOrigin(dir))
-      const failure = fetched.get(dir)
-      if (failure !== undefined) {
-        fetchErrors.set(index, failure)
-        break
-      }
-    }
+    const failure = yield* refreshRow(row, workspace, fetched)
+    if (failure !== undefined) fetchErrors.set(index, failure)
   }
   for (const reason of new Set(fetchErrors.values())) yield* Console.error(`sweep: ${reason}`)
 

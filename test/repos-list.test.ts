@@ -244,4 +244,55 @@ describe("weekly sweep", () => {
     // The local checkout is never moved.
     expect(spawnSync("git", ["rev-parse", "HEAD"], { cwd: local, encoding: "utf8" }).stdout).toBe(localHead)
   }, 60_000)
+
+  test("it fetches the workspace members that the fetched members.json names, and reports a named member with no checkout as error", async () => {
+    const workspace = mkdtempSync(join(WORK, "sweep-ws-"))
+    const up = join(workspace, "up")
+    mkdirSync(up)
+    const make = (name: string, files: Record<string, string>) => {
+      const dir = join(up, name)
+      mkdirSync(dir)
+      for (const [file, text] of Object.entries(files)) writeFileSync(join(dir, file), text)
+      commitAll(dir)
+      return dir
+    }
+    // Upstream: ws lists only alpha; alpha's test needs gamma; gamma is good.
+    const upWs = make("ws", { "members.json": JSON.stringify([{ dir: "alpha" }]), ".gitignore": "/alpha/\n/gamma/\n" })
+    make("alpha", {
+      "alpha.test.ts": "import { expect, test } from \"bun:test\"\nimport { ok } from \"../gamma/gamma.ts\"\ntest(\"gamma is ok\", () => expect(ok).toBe(true))\n"
+    })
+    const upGamma = make("gamma", { "gamma.ts": "export const ok = true\n" })
+    // Local checkouts, cloned now: their origin refs hold this state.
+    git(workspace, "clone", "-q", upWs, "ws")
+    const ws = join(workspace, "ws")
+    for (const name of ["alpha", "gamma"]) git(ws, "clone", "-q", join(up, name), name)
+    // Upstream moves on: ws adds gamma to its members, and gamma breaks alpha's test.
+    writeFileSync(join(upWs, "members.json"), JSON.stringify([{ dir: "alpha" }, { dir: "gamma" }]))
+    git(upWs, "commit", "-q", "-am", "add gamma")
+    writeFileSync(join(upGamma, "gamma.ts"), "export const ok = false\n")
+    git(upGamma, "commit", "-q", "-am", "break")
+
+    const list = join(workspace, "list.json")
+    writeFileSync(list, JSON.stringify({ rows: [{ repo: "ws/alpha", kind: "library-cli", config: { install: ["true"], test: ["bun test alpha.test.ts"] }, workspace: { root: "ws", inputs: [] } }] }))
+    const sweep = async () => {
+      const child = Bun.spawn([process.execPath, SWEEP, "--out", join(workspace, "out"), "--repos", list, "--workspace", workspace, "--dry-run"], {
+        cwd: WORK,
+        env: { PATH: "/usr/bin:/bin", HOME: mkdtempSync(join(WORK, "home-")) },
+        stdout: "pipe",
+        stderr: "pipe"
+      })
+      expect(await child.exited).toBe(0)
+      return (JSON.parse(readFileSync(join(workspace, "out", "latest.json"), "utf8")) as { results: ReadonlyArray<Row> }).results[0]!
+    }
+    // gamma is fetched because the fetched members.json names it, so its broken commit is checked.
+    expect((await sweep()).verdict).toBe("fail")
+
+    // The fetched members.json names delta, which has no local checkout.
+    writeFileSync(join(upWs, "members.json"), JSON.stringify([{ dir: "alpha" }, { dir: "gamma" }, { dir: "delta" }]))
+    git(upWs, "commit", "-q", "-am", "add delta")
+    const missing = await sweep()
+    expect(missing.verdict).toBe("error")
+    expect(missing.reason).toContain("member delta")
+    expect(missing.reason).toContain("no local git checkout")
+  }, 60_000)
 })

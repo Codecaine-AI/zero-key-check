@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { type AddressInfo, createServer, type Server } from "node:net"
+import { type AddressInfo, connect, createServer, type Server } from "node:net"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { Effect } from "effect"
@@ -115,8 +115,9 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(fixtureRepo("central-service"), "--central-window-ms", "3000")
     expect(run.json.verdict).toBe("pass")
     expect(run.exitCode).toBe(0)
+    // A TCP connect, not HTTP: a listener that still accepts must not pass as closed because it answers slowly.
     // A host firewall can drop a connect to a closed loopback port instead of refusing it, so bound the wait.
-    expect(await fetch("http://127.0.0.1:47814/", { signal: AbortSignal.timeout(2000) }).then(() => "answered", () => "closed")).toBe("closed")
+    expect(await tcpState("127.0.0.1", 47814)).toBe("closed")
   }, 30_000)
 
   test.each([
@@ -254,6 +255,19 @@ test("a listener on the health URL's host and port that never answers HTTP makes
   }
 }, 30_000)
 
+/** "open" when a TCP connect to host:port is accepted within 2 s, else "closed". */
+const tcpState = (host: string, port: number) =>
+  new Promise<"open" | "closed">((resolve) => {
+    const socket = connect({ host, port })
+    const done = (state: "open" | "closed") => {
+      socket.destroy()
+      resolve(state)
+    }
+    socket.setTimeout(2000, () => done("closed"))
+    socket.once("connect", () => done("open"))
+    socket.once("error", () => done("closed"))
+  })
+
 describe("portHeld binds the host and port of the health URL", () => {
   /** A raw TCP listener on `host`, on a port the OS picks. */
   const listenOn = (host: string) =>
@@ -268,6 +282,15 @@ describe("portHeld binds the host and port of the health URL", () => {
     const other = await listenOn("127.0.0.1")
     try {
       expect(await Effect.runPromise(portHeld(new URL(`http://127.0.0.1:${portOf(other)}/`)))).toBe(true)
+    } finally {
+      other.close()
+    }
+  })
+
+  test("a listener on 127.0.0.1 holds a localhost health URL", async () => {
+    const other = await listenOn("127.0.0.1")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://localhost:${portOf(other)}/`)))).toBe(true)
     } finally {
       other.close()
     }

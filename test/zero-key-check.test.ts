@@ -296,6 +296,16 @@ describe("portHeld binds the host and port of the health URL", () => {
     }
   })
 
+  test("a raw wildcard IPv4 listener holds a localhost health URL", async () => {
+    const other = await listenOn("0.0.0.0")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://localhost:${portOf(other)}/`)))).toBe(true)
+      expect(await Effect.runPromise(portHeld(new URL(`http://127.0.0.1:${portOf(other)}/`)))).toBe(true)
+    } finally {
+      other.close()
+    }
+  })
+
   test("a listener on another address does not hold it", async () => {
     const other = await listenOn("127.0.0.1")
     try {

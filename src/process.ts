@@ -3,7 +3,7 @@
  * that whole group when it closes. The tool never signals a process it did not start.
  */
 import { spawn } from "node:child_process"
-import { createServer } from "node:net"
+import { connect, createServer } from "node:net"
 import { Data, Effect, Option, type Scope } from "effect"
 
 export class SpawnError extends Data.TaggedError("SpawnError")<{
@@ -174,8 +174,22 @@ const bindHeld = (host: string, port: number): Effect.Effect<boolean> =>
     server.listen({ port, host, exclusive: true }, () => server.close(() => resume(Effect.succeed(false))))
   })
 
+/** True when a TCP connect to `host:port` is accepted within 1 s. It catches a wildcard listener that a bind on macOS misses. */
+const connectAccepted = (host: string, port: number): Effect.Effect<boolean> =>
+  Effect.callback<boolean>((resume) => {
+    const socket = connect({ host, port })
+    const done = (accepted: boolean) => {
+      socket.destroy()
+      resume(Effect.succeed(accepted))
+    }
+    // A host firewall can drop a connect to a closed port instead of refusing it, so bound the wait.
+    socket.setTimeout(1000, () => done(false))
+    socket.once("connect", () => done(true))
+    socket.once("error", () => done(false))
+  })
+
 /**
- * True when the health URL's address is already held. `localhost` can reach either loopback address,
+ * True when the health URL's address is already held: a bind on it fails, or a TCP connect to it is accepted. `localhost` can reach either loopback address,
  * so it is held when 127.0.0.1 or ::1 is held.
  */
 export const portHeld = (url: URL): Effect.Effect<boolean> => {
@@ -183,5 +197,7 @@ export const portHeld = (url: URL): Effect.Effect<boolean> => {
   // URL keeps an IPv6 host in brackets; listen wants it bare.
   const host = url.hostname.replace(/^\[(.*)\]$/, "$1")
   const hosts = host.toLowerCase() === "localhost" ? ["127.0.0.1", "::1"] : [host]
-  return Effect.forEach(hosts, (h) => bindHeld(h, port)).pipe(Effect.map((held) => held.some(Boolean)))
+  return Effect.forEach(hosts, (h) =>
+    bindHeld(h, port).pipe(Effect.flatMap((held) => held ? Effect.succeed(true) : connectAccepted(h, port)))
+  ).pipe(Effect.map((held) => held.some(Boolean)))
 }

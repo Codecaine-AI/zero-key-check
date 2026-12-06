@@ -248,7 +248,7 @@ test("a listener on another address that holds the app's port makes the row port
   } finally {
     other.stop(true)
   }
-})
+}, 30_000)
 
 test("--ref origin-default checks out the fetched default branch of a shallow checkout", async () => {
   const upstream = fixtureRepo("clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))

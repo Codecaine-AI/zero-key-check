@@ -10,7 +10,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 import { Data, Effect, Schema } from "effect"
 import { buildChildEnv, findNodes, type Host } from "./env.ts"
-import { OutputLog, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
+import { OutputLog, portHeld, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
 import { KINDS, type Kind, MembersFileJson, type RowConfig, type ZeroKeyConfig, ZeroKeyConfigJson } from "./schema.ts"
 
 export type Verdict = "pass" | "fail" | "port-busy" | "error" | "skipped"
@@ -227,6 +227,19 @@ const checkoutCommit = (git: Git, dest: string, sha: string, what: string) =>
     ? Effect.void
     : Effect.fail(new CheckError({ reason: `cannot check out ${sha.slice(0, 12)} in the copy of ${what}` }))
 
+/**
+ * Move a full clone of a local checkout to `sha`, detached. A clone of a shallow checkout ignores `--local`
+ * and copies only the source's branches and HEAD, not its `origin/*` refs, so fetch `sha` from the source first.
+ */
+const checkoutFromSource = (git: Git, dest: string, sha: string, what: string) =>
+  Effect.gen(function*() {
+    if (git(dest, ["cat-file", "-e", `${sha}^{commit}`]).status !== 0) {
+      const fetch = git(dest, ["fetch", "--quiet", "--no-tags", "origin", sha])
+      if (fetch.status !== 0) return yield* new CheckError({ reason: `cannot copy ${sha.slice(0, 12)} of ${what}: ${fetch.stderr.trim()}` })
+    }
+    yield* checkoutCommit(git, dest, sha, what)
+  })
+
 /** A fresh copy: the dir that was cloned into, and the repo's subdir inside it. */
 interface Copy {
   readonly scanRoot: string
@@ -248,7 +261,7 @@ const repoCopy = (git: Git, repoDir: string, dest: string, notes: Array<string>,
     const sha = yield* refCommit(git, top, ref, notes, "repo")
     const clone = git(dirname(dest), ["clone", "--quiet", "--local", "--no-hardlinks", top, dest])
     if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
-    if (sha) yield* checkoutCommit(git, dest, sha, top)
+    if (sha) yield* checkoutFromSource(git, dest, sha, top)
     if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
     if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
     const copy: Copy = { scanRoot: dest, subdir, top }
@@ -273,7 +286,7 @@ const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest
     const wsSha = yield* refCommit(git, wsRoot, ref, notes, "workspace")
     const clone = git(dirname(dest), ["clone", "--quiet", "--local", "--no-hardlinks", wsRoot, dest])
     if (clone.status !== 0) return yield* new CheckError({ reason: `git clone of the workspace failed: ${clone.stderr.trim()}` })
-    if (wsSha) yield* checkoutCommit(git, dest, wsSha, wsRoot)
+    if (wsSha) yield* checkoutFromSource(git, dest, wsSha, wsRoot)
 
     const membersFile = join(dest, "members.json")
     if (!existsSync(membersFile)) return yield* new CheckError({ reason: `the workspace ${wsRoot} has no committed members.json` })
@@ -422,6 +435,9 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     const busy = health ? yield* probe(health.url) : undefined
     if (health && busy !== undefined && chosen !== "library-cli" && !commands.desktop) {
       return result("port-busy", `${health.url} already answers (HTTP ${busy}); not started, because something else serves it`)
+    }
+    if (health && chosen === "app" && !commands.desktop && (yield* portHeld(health.url))) {
+      return result("port-busy", `the port of ${health.url} is held by a listener on another address; not started, because something else serves it`)
     }
 
     if (!options.inPlace) {

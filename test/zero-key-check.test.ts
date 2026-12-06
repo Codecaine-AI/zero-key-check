@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { ALLOWED_ENV_NAMES, pickNode, type NodeCandidate } from "../src/env.ts"
 
 const ROOT = join(import.meta.dir, "..")
@@ -236,6 +237,32 @@ test("an app whose health URL already answers is reported port-busy, not started
     other.stop(true)
   }
 })
+
+test("a listener on another address that holds the app's port makes the row port-busy, and it keeps running", async () => {
+  // A raw TCP listener on every address that never answers HTTP: the health probe gets no answer, but the port is taken.
+  const other = Bun.listen({ hostname: "0.0.0.0", port: 47811, socket: { data: () => {} } })
+  try {
+    const run = await runCli(fixtureRepo("clean-app"))
+    expect(run.json.verdict).toBe("port-busy")
+    expect(run.json.reason).toContain("held by a listener on another address")
+  } finally {
+    other.stop(true)
+  }
+})
+
+test("--ref origin-default checks out the fetched default branch of a shallow checkout", async () => {
+  const upstream = fixtureRepo("clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))
+  const local = join(mkdtempSync(join(WORK, "shallow-")), "lib")
+  git(WORK, "clone", "-q", "--depth", "1", pathToFileURL(upstream).href, local)
+  writeFileSync(join(upstream, "add.ts"), "export const add = (a: number, b: number): number => a + b\n")
+  git(upstream, "commit", "-q", "-am", "fix")
+  git(local, "fetch", "-q", "--depth", "1", "origin")
+  // The local HEAD still holds the bug; only origin/main, which no local branch holds, has the fix.
+  expect((await runCli(local)).json.verdict).toBe("fail")
+  const run = await runCli(local, "--ref", "origin-default")
+  expect(run.json.reason).not.toContain("cannot check out")
+  expect(run.json.verdict).toBe("pass")
+}, 60_000)
 
 test("a repo with no zero-key.json and no --kind is an error that says how to add one", async () => {
   const repo = fixtureRepo("clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))

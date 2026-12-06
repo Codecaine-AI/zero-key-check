@@ -3,6 +3,7 @@
  * that whole group when it closes. The tool never signals a process it did not start.
  */
 import { spawn } from "node:child_process"
+import { createServer } from "node:net"
 import { Data, Effect, Option, type Scope } from "effect"
 
 export class SpawnError extends Data.TaggedError("SpawnError")<{
@@ -159,3 +160,17 @@ export const probe = (url: string): Effect.Effect<number | undefined> =>
     Effect.map((response) => response.status),
     Effect.orElseSucceed(() => undefined)
   )
+
+/**
+ * Whether a listener on another address holds the port of `url`. A server that binds only a non-loopback
+ * address (such as a Tailscale IP) does not answer the loopback health URL, but an app that binds every
+ * address still fails with EADDRINUSE. So try to bind the port on every address, then let it go at once.
+ */
+export const portHeld = (url: string): Effect.Effect<boolean> =>
+  Effect.callback<boolean>((resume) => {
+    const { port, protocol } = new URL(url)
+    const number = Number(port || (protocol === "https:" ? 443 : 80))
+    const server = createServer()
+    server.once("error", (error: NodeJS.ErrnoException) => resume(Effect.succeed(error.code === "EADDRINUSE")))
+    server.listen({ port: number, host: "0.0.0.0", exclusive: true }, () => server.close(() => resume(Effect.succeed(false))))
+  })

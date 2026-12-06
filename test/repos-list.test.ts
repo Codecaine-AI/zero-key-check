@@ -101,6 +101,16 @@ test("a vendorKeys row still runs, and its result notes the allowed keys and rea
   expect(results[0]!.notes).toContain("allowed vendor keys: DEEPGRAM_API_KEY (live dictation)")
 })
 
+test("a row whose platforms leave out this platform is skipped with the reason", async () => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  repoAt(workspace, "lib", "clean-lib")
+  const other = process.platform === "linux" ? "darwin" : "linux"
+  const { results, exitCode } = await audit(workspace, [{ repo: "lib", kind: "library-cli", platforms: [other] }])
+  expect(results[0]!.verdict).toBe("skipped")
+  expect(results[0]!.reason).toBe(`platform: runs only on ${other}`)
+  expect(exitCode).toBe(0)
+})
+
 describe("workspace member copy", () => {
   /**
    * A meta-workspace `ws` whose members alpha and beta are separate git repos, ignored by ws.

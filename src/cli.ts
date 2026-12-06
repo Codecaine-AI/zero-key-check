@@ -155,6 +155,8 @@ const program = Effect.gen(function*() {
     for (const row of audit.rows) {
       const result = row.exception
         ? skippedResult(row.repo, row.config?.kind ?? row.kind, row.exception.reason)
+        : row.platforms && !(row.platforms as ReadonlyArray<string>).includes(process.platform)
+        ? skippedResult(row.repo, row.config?.kind ?? row.kind, `runs only on ${row.platforms.join(", ")}`, "platform")
         : yield* checkRepo(host, {
           repoDir: join(workspace, row.repo),
           kind: undefined,

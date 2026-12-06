@@ -190,13 +190,18 @@ const commandsFor = (kind: Kind, config: RowConfig | undefined, inPlace: boolean
 
 
 /** A row that repos.json excepts: never run, reported as `skipped` with the row's reason. */
-export const skippedResult = (label: string, kind: Kind | undefined, reason: string): CheckResult => ({
+export const skippedResult = (
+  label: string,
+  kind: Kind | undefined,
+  reason: string,
+  why: "exception" | "platform" = "exception"
+): CheckResult => ({
   repo: label,
   kind: kind ?? null,
   mode: "fresh-copy",
   verdict: "skipped",
-  reason: `exception: ${reason}`,
-  notes: ["not run: the repos.json row has an exception"],
+  reason: `${why}: ${reason}`,
+  notes: [why === "exception" ? "not run: the repos.json row has an exception" : "not run: the repos.json row does not list this platform"],
   steps: [],
   outputTail: [],
   durationMs: 0

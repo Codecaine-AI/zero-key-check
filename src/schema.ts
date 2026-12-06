@@ -69,6 +69,8 @@ export const AuditRow = Schema.Struct({
   kind: Schema.optional(Kind),
   config: Schema.optional(RowConfig),
   exception: Schema.optional(Schema.Struct({ reason: Schema.String.check(Schema.isPattern(/\S/)) })),
+  /** The OS platforms (Node `process.platform`) the repo runs on. On any other platform the row reports `skipped`. */
+  platforms: Schema.optional(Schema.Array(Schema.Literals(["darwin", "linux", "win32"]))),
   vendorKeys: Schema.optional(Schema.Struct({
     keys: Schema.Array(Schema.String.check(Schema.isPattern(/\S/))),
     reason: Schema.String.check(Schema.isPattern(/\S/))

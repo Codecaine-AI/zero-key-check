@@ -91,6 +91,16 @@ test("an exception row is skipped with its reason, never run, and does not fail 
   expect(exitCode).toBe(0)
 })
 
+test("a vendorKeys row still runs, and its result notes the allowed keys and reason", async () => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  repoAt(workspace, "lib", "clean-lib")
+  const { results } = await audit(workspace, [
+    { repo: "lib", kind: "library-cli", vendorKeys: { keys: ["DEEPGRAM_API_KEY"], reason: "live dictation" } }
+  ])
+  expect(results[0]!.verdict).toBe("pass")
+  expect(results[0]!.notes).toContain("allowed vendor keys: DEEPGRAM_API_KEY (live dictation)")
+})
+
 describe("workspace member copy", () => {
   /**
    * A meta-workspace `ws` whose members alpha and beta are separate git repos, ignored by ws.

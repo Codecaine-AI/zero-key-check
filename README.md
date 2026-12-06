@@ -92,6 +92,7 @@ Per-PR CI stays only in knowledge-system and transcriber. token-gateway has no p
 - `config` holds the same fields as `zero-key.json`. A committed `zero-key.json` in the repo wins over the whole `config`.
 - The kind comes from `zero-key.json`, then `config.kind`, then the row's `kind`. `--kind` on the command line overrides all three.
 - `exception: { reason }` makes the row report `skipped` with the reason. The row is never run, and never passes or fails.
+- `vendorKeys: { keys, reason }` names vendor keys that an app may still read, with the reason. The row still runs. The check reads no source code, so this field records the decision and adds a note to the result.
 - An older audit file (`{ rows: [{ repo, kind }] }`, extra fields ignored) still works with `--audit`.
 
 ### Meta-workspace members

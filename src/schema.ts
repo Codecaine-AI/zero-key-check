@@ -61,12 +61,18 @@ export const MembersFileJson = Schema.fromJsonString(MembersFile)
  * One row of repos.json or of an older audit file. Extra fields are allowed and ignored.
  * A committed `zero-key.json` in the repo wins over `config`. The kind comes from `zero-key.json`,
  * then `config.kind`, then `kind`. An `exception` row is never run and reports `skipped` with its reason.
+ * `vendorKeys` names vendor keys that an app may still read, each with its reason. The row still runs.
+ * The check reads no source, so this field only records the decision and adds a note to the result.
  */
 export const AuditRow = Schema.Struct({
   repo: Schema.String,
   kind: Schema.optional(Kind),
   config: Schema.optional(RowConfig),
   exception: Schema.optional(Schema.Struct({ reason: Schema.String.check(Schema.isPattern(/\S/)) })),
+  vendorKeys: Schema.optional(Schema.Struct({
+    keys: Schema.Array(Schema.String.check(Schema.isPattern(/\S/))),
+    reason: Schema.String.check(Schema.isPattern(/\S/))
+  })),
   workspace: Schema.optional(WorkspaceSpec)
 })
 export type AuditRow = typeof AuditRow.Type

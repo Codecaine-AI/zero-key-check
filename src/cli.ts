@@ -165,8 +165,11 @@ const program = Effect.gen(function*() {
           label: row.repo,
           ...windowOption
         })
-      results.push(result)
-      yield* say(formatResult(result))
+      const noted = row.vendorKeys
+        ? { ...result, notes: [...result.notes, `allowed vendor keys: ${row.vendorKeys.keys.join(", ")} (${row.vendorKeys.reason})`] }
+        : result
+      results.push(noted)
+      yield* say(formatResult(noted))
     }
     yield* say(`\n${formatTable(results)}`)
     if (args.json) yield* Console.log(JSON.stringify({ results }, null, 2))

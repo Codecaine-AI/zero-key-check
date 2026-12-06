@@ -3,6 +3,7 @@
  * that whole group when it closes. The tool never signals a process it did not start.
  */
 import { spawn } from "node:child_process"
+import { connect, createServer } from "node:net"
 import { Data, Effect, Option, type Scope } from "effect"
 
 export class SpawnError extends Data.TaggedError("SpawnError")<{
@@ -159,3 +160,44 @@ export const probe = (url: string): Effect.Effect<number | undefined> =>
     Effect.map((response) => response.status),
     Effect.orElseSucceed(() => undefined)
   )
+
+/**
+ * Whether another listener holds the socket the app needs: the host and port of its health URL.
+ * A server that does not answer HTTP (or answers only on another path) still makes the app fail with EADDRINUSE.
+ * So try to bind that host and port, then let it go at once. A listener on another address does not count.
+ */
+/** True when `host:port` cannot be bound because another socket holds it. Other bind errors count as free. */
+const bindHeld = (host: string, port: number): Effect.Effect<boolean> =>
+  Effect.callback<boolean>((resume) => {
+    const server = createServer()
+    server.once("error", (error: NodeJS.ErrnoException) => resume(Effect.succeed(error.code === "EADDRINUSE")))
+    server.listen({ port, host, exclusive: true }, () => server.close(() => resume(Effect.succeed(false))))
+  })
+
+/** True when a TCP connect to `host:port` is accepted within 1 s. It catches a wildcard listener that a bind on macOS misses. */
+const connectAccepted = (host: string, port: number): Effect.Effect<boolean> =>
+  Effect.callback<boolean>((resume) => {
+    const socket = connect({ host, port })
+    const done = (accepted: boolean) => {
+      socket.destroy()
+      resume(Effect.succeed(accepted))
+    }
+    // A host firewall can drop a connect to a closed port instead of refusing it, so bound the wait.
+    socket.setTimeout(1000, () => done(false))
+    socket.once("connect", () => done(true))
+    socket.once("error", () => done(false))
+  })
+
+/**
+ * True when the health URL's address is already held: a bind on it fails, or a TCP connect to it is accepted. `localhost` can reach either loopback address,
+ * so it is held when 127.0.0.1 or ::1 is held.
+ */
+export const portHeld = (url: URL): Effect.Effect<boolean> => {
+  const port = Number(url.port || (url.protocol === "https:" ? 443 : 80))
+  // URL keeps an IPv6 host in brackets; listen wants it bare.
+  const host = url.hostname.replace(/^\[(.*)\]$/, "$1")
+  const hosts = host.toLowerCase() === "localhost" ? ["127.0.0.1", "::1"] : [host]
+  return Effect.forEach(hosts, (h) =>
+    bindHeld(h, port).pipe(Effect.flatMap((held) => held ? Effect.succeed(true) : connectAccepted(h, port)))
+  ).pipe(Effect.map((held) => held.some(Boolean)))
+}

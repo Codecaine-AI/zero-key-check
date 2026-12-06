@@ -2,8 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
+import { type AddressInfo, connect, createServer, type Server } from "node:net"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+import { Effect } from "effect"
 import { ALLOWED_ENV_NAMES, pickNode, type NodeCandidate } from "../src/env.ts"
+import { portHeld } from "../src/process.ts"
 
 const ROOT = join(import.meta.dir, "..")
 const CLI = join(ROOT, "src", "cli.ts")
@@ -52,7 +56,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(fixtureRepo(fixture))
     expect(run.json.verdict).toBe(verdict)
     expect(run.exitCode).toBe(exitCode)
-  })
+  }, 30_000)
 
   test("leaky-env fails: the untracked .env never reaches the fresh copy", async () => {
     const repo = fixtureRepo("leaky-env")
@@ -60,7 +64,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(repo)
     expect(run.json.verdict).toBe("fail")
     expect(run.json.outputTail.join("\n")).toContain("OPENAI_API_KEY is missing")
-  })
+  }, 30_000)
 
   test("leaky-env in place is refused because of the untracked .env", async () => {
     const repo = fixtureRepo("leaky-env")
@@ -111,8 +115,10 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(fixtureRepo("central-service"), "--central-window-ms", "3000")
     expect(run.json.verdict).toBe("pass")
     expect(run.exitCode).toBe(0)
-    expect(await fetch("http://127.0.0.1:47814/").then(() => "answered", () => "closed")).toBe("closed")
-  })
+    // A TCP connect, not HTTP: a listener that still accepts must not pass as closed because it answers slowly.
+    // A host firewall can drop a connect to a closed loopback port instead of refusing it, so bound the wait.
+    expect(await tcpState("127.0.0.1", 47814)).toBe("closed")
+  }, 30_000)
 
   test.each([
     ["bun", "bun run start-bun"],
@@ -236,6 +242,104 @@ test("an app whose health URL already answers is reported port-busy, not started
     other.stop(true)
   }
 })
+
+test("a listener on the health URL's host and port that never answers HTTP makes the row port-busy, and it keeps running", async () => {
+  // A raw TCP listener on the app's own address: the health probe gets no answer, but the app could not bind.
+  const other = Bun.listen({ hostname: "127.0.0.1", port: 47811, socket: { data: () => {} } })
+  try {
+    const run = await runCli(fixtureRepo("clean-app"))
+    expect(run.json.verdict).toBe("port-busy")
+    expect(run.json.reason).toContain("are held by another listener")
+  } finally {
+    other.stop(true)
+  }
+}, 30_000)
+
+/** "open" when a TCP connect to host:port is accepted within 2 s, else "closed". */
+const tcpState = (host: string, port: number) =>
+  new Promise<"open" | "closed">((resolve) => {
+    const socket = connect({ host, port })
+    const done = (state: "open" | "closed") => {
+      socket.destroy()
+      resolve(state)
+    }
+    socket.setTimeout(2000, () => done("closed"))
+    socket.once("connect", () => done("open"))
+    socket.once("error", () => done("closed"))
+  })
+
+describe("portHeld binds the host and port of the health URL", () => {
+  /** A raw TCP listener on `host`, on a port the OS picks. */
+  const listenOn = (host: string) =>
+    new Promise<Server>((resolve, reject) => {
+      const server = createServer()
+      server.once("error", reject)
+      server.listen({ host, port: 0, exclusive: true }, () => resolve(server))
+    })
+  const portOf = (server: Server) => (server.address() as AddressInfo).port
+
+  test("a listener on the same address holds it", async () => {
+    const other = await listenOn("127.0.0.1")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://127.0.0.1:${portOf(other)}/`)))).toBe(true)
+    } finally {
+      other.close()
+    }
+  })
+
+  test("a listener on 127.0.0.1 holds a localhost health URL", async () => {
+    const other = await listenOn("127.0.0.1")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://localhost:${portOf(other)}/`)))).toBe(true)
+    } finally {
+      other.close()
+    }
+  })
+
+  test("a raw wildcard IPv4 listener holds a localhost health URL", async () => {
+    const other = await listenOn("0.0.0.0")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://localhost:${portOf(other)}/`)))).toBe(true)
+      expect(await Effect.runPromise(portHeld(new URL(`http://127.0.0.1:${portOf(other)}/`)))).toBe(true)
+    } finally {
+      other.close()
+    }
+  })
+
+  test("a listener on another address does not hold it", async () => {
+    const other = await listenOn("127.0.0.1")
+    try {
+      expect(await Effect.runPromise(portHeld(new URL(`http://[::1]:${portOf(other)}/`)))).toBe(false)
+    } finally {
+      other.close()
+    }
+  })
+})
+
+test("a malformed health URL fails only its row with an error, and the other rows still run", async () => {
+  const workspace = mkdtempSync(join(WORK, "workspace-"))
+  cpSync(fixtureRepo("clean-app", (dir) => rmSync(join(dir, "zero-key.json"))), join(workspace, "bad-url"), { recursive: true })
+  cpSync(fixtureRepo("clean-lib"), join(workspace, "lib"), { recursive: true })
+  const audit = join(workspace, "audit.json")
+  writeFileSync(audit, JSON.stringify({ rows: [{ repo: "bad-url", config: { kind: "app", health: { url: "http://127.0.0.1:notaport/" } } }, { repo: "lib", kind: "library-cli" }] }))
+  const run = await runCli("--audit", audit, "--workspace", workspace)
+  expect(run.json.results!.map((r) => [r.repo, r.verdict])).toEqual([["bad-url", "error"], ["lib", "pass"]])
+  expect(run.json.results![0]!.reason).toContain("not a valid http or https URL")
+})
+
+test("--ref origin-default checks out the fetched default branch of a shallow checkout", async () => {
+  const upstream = fixtureRepo("clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))
+  const local = join(mkdtempSync(join(WORK, "shallow-")), "lib")
+  git(WORK, "clone", "-q", "--depth", "1", pathToFileURL(upstream).href, local)
+  writeFileSync(join(upstream, "add.ts"), "export const add = (a: number, b: number): number => a + b\n")
+  git(upstream, "commit", "-q", "-am", "fix")
+  git(local, "fetch", "-q", "--depth", "1", "origin")
+  // The local HEAD still holds the bug; only origin/main, which no local branch holds, has the fix.
+  expect((await runCli(local)).json.verdict).toBe("fail")
+  const run = await runCli(local, "--ref", "origin-default")
+  expect(run.json.reason).not.toContain("cannot check out")
+  expect(run.json.verdict).toBe("pass")
+}, 60_000)
 
 test("a repo with no zero-key.json and no --kind is an error that says how to add one", async () => {
   const repo = fixtureRepo("clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))

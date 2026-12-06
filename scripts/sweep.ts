@@ -17,7 +17,7 @@ import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Console, Data, Effect, Runtime, Schema } from "effect"
 import { DEFAULT_BRANCH_REFS } from "../src/check.ts"
-import { type AuditRow, AuditFileJson, MembersFileJson } from "../src/schema.ts"
+import { type AuditRow, AuditFileJson, MembersFileJson, runsOn } from "../src/schema.ts"
 import { AuditOutputJson, decideAction, type ExistingIssue, ISSUE_REPO, ISSUE_TITLE } from "../src/sweep.ts"
 
 const ROOT = join(import.meta.dir, "..")
@@ -190,7 +190,8 @@ const program = Effect.gen(function*() {
   const args = yield* parseArgs(process.argv.slice(2))
   const ranAt = new Date().toISOString()
 
-  // Refresh each checkout's origin refs, once per dir. Exception and no-code rows clone nothing.
+  // Refresh each checkout's origin refs, once per dir. Exception, no-code and other-platform rows clone nothing.
+  // The audit still gets those rows and reports them skipped.
   const list = yield* Effect.try({ try: () => readFileSync(args.repos, "utf8"), catch: () => new SweepError({ message: `cannot read ${args.repos}` }) }).pipe(
     Effect.flatMap((text) => Schema.decodeUnknownEffect(AuditFileJson)(text)),
     Effect.mapError((e) => e instanceof SweepError ? e : new SweepError({ message: `invalid repo list ${args.repos}: ${e.message}` }))
@@ -199,7 +200,7 @@ const program = Effect.gen(function*() {
   const fetched = new Map<string, string | undefined>()
   const fetchErrors = new Map<number, string>()
   for (const [index, row] of list.rows.entries()) {
-    if (row.exception || (row.config?.kind ?? row.kind) === "no-code") continue
+    if (row.exception || (row.config?.kind ?? row.kind) === "no-code" || !runsOn(row, process.platform)) continue
     const failure = yield* refreshRow(row, workspace, fetched)
     if (failure !== undefined) fetchErrors.set(index, failure)
   }

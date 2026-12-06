@@ -13,7 +13,7 @@ import { Cause, Config, Console, Data, Effect, Option, Runtime, Schema } from "e
 import { checkRepo, type CheckResult, type Ref, REFS, skippedResult } from "./check.ts"
 import { bunDir, type Host } from "./env.ts"
 import { exitCodeFor, formatResult, formatTable } from "./report.ts"
-import { AuditFileJson, Kind, KINDS } from "./schema.ts"
+import { AuditFileJson, Kind, KINDS, runsOn } from "./schema.ts"
 
 const USAGE = `zero-key-check [repo-dir] [options]
 
@@ -155,6 +155,8 @@ const program = Effect.gen(function*() {
     for (const row of audit.rows) {
       const result = row.exception
         ? skippedResult(row.repo, row.config?.kind ?? row.kind, row.exception.reason)
+        : !runsOn(row, process.platform)
+        ? skippedResult(row.repo, row.config?.kind ?? row.kind, `runs only on ${(row.platforms ?? []).join(", ")}`, "platform")
         : yield* checkRepo(host, {
           repoDir: join(workspace, row.repo),
           kind: undefined,

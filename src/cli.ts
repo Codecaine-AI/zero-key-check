@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * zero-key-check [repo-dir] [--kind <kind>] [--in-place] [--audit <audit.json>] [--workspace <dir>] [--json]
+ * zero-key-check [repo-dir] [--kind <kind>] [--in-place] [--audit <repos.json>] [--workspace <dir>] [--json]
  *
  * The one runner. It reads the caller's environment once, through Config, and only for PATH, HOME
  * and the toolchain locations. It is the only place that prints and sets the exit code.
@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { Cause, Config, Console, Data, Effect, Option, Runtime, Schema } from "effect"
-import { checkRepo, type CheckResult } from "./check.ts"
+import { checkRepo, type CheckResult, type Ref, REFS, skippedResult } from "./check.ts"
 import { bunDir, type Host } from "./env.ts"
 import { exitCodeFor, formatResult, formatTable } from "./report.ts"
 import { AuditFileJson, Kind, KINDS } from "./schema.ts"
@@ -22,8 +22,11 @@ Run a repo with an empty env and no HOME secrets, and check it by its kind.
   repo-dir              The repo to check (default: .)
   --kind <kind>         ${KINDS.join(" | ")} (default: from zero-key.json)
   --in-place            Check the repo where it is: no fresh clone, no install
-  --audit <audit.json>  Check each row of { rows: [{ repo, kind }] }, repo relative to the workspace
+  --audit <repos.json>  Check each row of { rows: [{ repo, kind, config, exception, workspace }] },
+                        repo relative to the workspace (an older { rows: [{ repo, kind }] } file works too)
   --workspace <dir>     The root that audit rows are relative to (default: ~/workspace)
+  --ref <ref>           What a fresh copy checks out: head (default) or origin-default, the fetched
+                        default branch (origin/HEAD). It never fetches; fetch first
   --json                Print a machine-readable result
   --central-window-ms <ms>  The central-service window per run (default 30000; for tests)
   -h, --help            Print this help
@@ -47,6 +50,7 @@ interface Args {
   readonly audit: string | undefined
   readonly workspace: string | undefined
   readonly json: boolean
+  readonly ref: Ref | undefined
   readonly help: boolean
   readonly centralWindowMs: number | undefined
 }
@@ -59,6 +63,7 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
     let workspace: string | undefined
     let inPlace = false
     let json = false
+    let ref: Ref | undefined
     let help = false
     let centralWindowMs: number | undefined
     for (let i = 0; i < argv.length; i++) {
@@ -77,6 +82,13 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
           centralWindowMs = ms
           break
         }
+        case "--ref": {
+          const text = value()
+          const found = REFS.find((r) => r === text)
+          if (!found) return yield* new UsageError({ message: `--ref needs one of: ${REFS.join(", ")}` })
+          ref = found
+          break
+        }
         case "--in-place": inPlace = true; break
         case "--json": json = true; break
         case "-h": case "--help": help = true; break
@@ -85,8 +97,9 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
           positional.push(arg)
       }
     }
+    if (ref === "origin-default" && inPlace) return yield* new UsageError({ message: "--ref origin-default needs a fresh copy; drop --in-place" })
     if (positional.length > 1) return yield* new UsageError({ message: `one repo-dir only, got: ${positional.join(" ")}` })
-    return { repoDir: positional[0] ?? ".", kind, inPlace, audit, workspace, json, help, centralWindowMs }
+    return { repoDir: positional[0] ?? ".", kind, inPlace, audit, workspace, json, ref, help, centralWindowMs }
   })
 
 const optional = (name: string) => Config.String(name).pipe(Config.option, Config.map(Option.getOrUndefined))
@@ -124,7 +137,10 @@ const program = Effect.gen(function*() {
   if (args.help) return yield* Console.log(USAGE)
   const kind = yield* decodeKind(args.kind)
   const host = yield* readHost
-  const windowOption = args.centralWindowMs === undefined ? {} : { centralWindowMs: args.centralWindowMs }
+  const windowOption = {
+    ...(args.centralWindowMs === undefined ? {} : { centralWindowMs: args.centralWindowMs }),
+    ...(args.ref === undefined ? {} : { ref: args.ref })
+  }
   const say = (text: string) => (args.json ? Effect.void : Console.log(text))
 
   let results: Array<CheckResult>
@@ -137,9 +153,23 @@ const program = Effect.gen(function*() {
     const workspace = resolve(args.workspace ?? join(host.home, "workspace"))
     results = []
     for (const row of audit.rows) {
-      const result = yield* checkRepo(host, { repoDir: join(workspace, row.repo), kind: row.kind ?? kind, inPlace: args.inPlace, label: row.repo, ...windowOption })
-      results.push(result)
-      yield* say(formatResult(result))
+      const result = row.exception
+        ? skippedResult(row.repo, row.config?.kind ?? row.kind, row.exception.reason)
+        : yield* checkRepo(host, {
+          repoDir: join(workspace, row.repo),
+          kind: undefined,
+          fallbackKind: row.kind ?? kind,
+          rowConfig: row.config,
+          workspace: row.workspace && { root: join(workspace, row.workspace.root), inputs: row.workspace.inputs ?? [] },
+          inPlace: args.inPlace,
+          label: row.repo,
+          ...windowOption
+        })
+      const noted = row.vendorKeys
+        ? { ...result, notes: [...result.notes, `allowed vendor keys: ${row.vendorKeys.keys.join(", ")} (${row.vendorKeys.reason})`] }
+        : result
+      results.push(noted)
+      yield* say(formatResult(noted))
     }
     yield* say(`\n${formatTable(results)}`)
     if (args.json) yield* Console.log(JSON.stringify({ results }, null, 2))

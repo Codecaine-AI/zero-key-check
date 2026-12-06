@@ -1,7 +1,7 @@
 /** What a person reads: one line per check, notes, the output tail on fail, and the audit table. */
 import type { CheckResult, Verdict } from "./check.ts"
 
-const LABEL: Record<Verdict, string> = { pass: "PASS", fail: "FAIL", "port-busy": "BUSY", error: "ERROR" }
+const LABEL: Record<Verdict, string> = { pass: "PASS", fail: "FAIL", "port-busy": "BUSY", error: "ERROR", skipped: "SKIP" }
 
 export const formatResult = (r: CheckResult): string => {
   const lines = [`${LABEL[r.verdict]}  ${r.repo} (${r.kind ?? "no kind"}, ${r.mode}): ${r.reason}`]
@@ -21,10 +21,12 @@ export const formatTable = (results: ReadonlyArray<CheckResult>): string => {
   const widths = [0, 1, 2].map((i) => Math.max(head[i]!.length, ...rows.map((row) => row[i]!.length)))
   const line = (cells: ReadonlyArray<string>) => cells.map((c, i) => (i < 3 ? pad(c, widths[i]!) : c)).join("  ")
   const passed = results.filter((r) => r.verdict === "pass").length
-  return [line(head), line(widths.map((w) => "-".repeat(w)).concat("------")), ...rows.map(line), "", `${passed}/${results.length} passed`].join("\n")
+  const skipped = results.filter((r) => r.verdict === "skipped").length
+  const summary = `${passed}/${results.length - skipped} passed${skipped > 0 ? `, ${skipped} skipped by exception` : ""}`
+  return [line(head), line(widths.map((w) => "-".repeat(w)).concat("------")), ...rows.map(line), "", summary].join("\n")
 }
 
-/** 0 when every check passed, 1 when any failed or errored, 3 when the only misses are busy ports. */
+/** 0 when every check passed or was skipped by exception, 1 when any failed or errored, 3 when the only misses are busy ports. */
 export const exitCodeFor = (results: ReadonlyArray<CheckResult>): number => {
   if (results.some((r) => r.verdict === "fail" || r.verdict === "error")) return 1
   if (results.some((r) => r.verdict === "port-busy")) return 3

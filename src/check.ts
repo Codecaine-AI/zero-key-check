@@ -3,17 +3,23 @@
  * build the empty child environment, and run the kind's check.
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs"
+import { cpSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs"
 import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { pathToFileURL } from "node:url"
 import { Data, Effect, Schema } from "effect"
 import { buildChildEnv, findNodes, type Host } from "./env.ts"
 import { OutputLog, probe, runStep, SpawnError, start, type StepResult } from "./process.ts"
-import { KINDS, type Kind, type ZeroKeyConfig, ZeroKeyConfigJson } from "./schema.ts"
+import { KINDS, type Kind, MembersFileJson, type RowConfig, type ZeroKeyConfig, ZeroKeyConfigJson } from "./schema.ts"
 
-export type Verdict = "pass" | "fail" | "port-busy" | "error"
+export type Verdict = "pass" | "fail" | "port-busy" | "error" | "skipped"
 export type Mode = "fresh-copy" | "in-place"
+/** What a fresh copy checks out: the local HEAD, or the fetched default branch (origin/HEAD). */
+export type Ref = "head" | "origin-default"
+export const REFS: ReadonlyArray<Ref> = ["head", "origin-default"]
+/** The refs `--ref origin-default` tries, in order. The sweep reads the fetched members.json from the same ref. */
+export const DEFAULT_BRANCH_REFS: ReadonlyArray<string> = ["origin/HEAD", "origin/main", "origin/master"]
 
 export interface CheckResult {
   readonly repo: string
@@ -28,10 +34,27 @@ export interface CheckResult {
   readonly durationMs: number
 }
 
+/** A meta-workspace to copy around the repo: the workspace repo, its member repos, and declared inputs. */
+export interface WorkspaceCopy {
+  /** The local checkout of the workspace repo. It holds `members.json`, and the repo dir is inside it. */
+  readonly root: string
+  /** Ignored paths in the local workspace checkout to copy into the fresh copy. */
+  readonly inputs: ReadonlyArray<string>
+}
+
 export interface CheckOptions {
   readonly repoDir: string
+  /** The kind that wins over every other source: the `--kind` flag. */
   readonly kind: Kind | undefined
+  /** The kind when neither `zero-key.json` nor `rowConfig` gives one: a repos.json row's `kind`. */
+  readonly fallbackKind?: Kind | undefined
+  /** The config when the repo has no committed `zero-key.json`: a repos.json row's `config`. */
+  readonly rowConfig?: RowConfig | undefined
+  /** Run the repo inside a fresh copy of this meta-workspace. */
+  readonly workspace?: WorkspaceCopy | undefined
   readonly inPlace: boolean
+  /** What a fresh copy checks out. Defaults to `head`. The check never fetches: the caller does. */
+  readonly ref?: Ref | undefined
   /** How the repo is named in the result. Defaults to the absolute path. */
   readonly label?: string
   /** How long each central-service run gets. Defaults to CENTRAL_WINDOW_MS. Tests set it lower. */
@@ -123,7 +146,10 @@ const deleteEnvEntries = (workDir: string, when: string, notes: Array<string>) =
 /** A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. */
 const tempRoot = Effect.acquireRelease(
   Effect.promise(async () => {
-    const root = await mkdtemp(join(realpathSync(tmpdir()), "zero-key-"))
+    // A short root under /tmp: macOS caps Unix socket paths at 104 bytes, and the name avoids
+    // words such as "key" that tests can match in a path.
+    const base = process.platform === "win32" ? tmpdir() : "/tmp"
+    const root = await mkdtemp(join(realpathSync(base), "zkc-"))
     await mkdir(join(root, "home"))
     await mkdir(join(root, "tmp"))
     return root
@@ -138,8 +164,8 @@ const failIfNonZero = (step: StepResult, what: string) =>
 
 type Step = "install" | "dev" | "test"
 
-/** The command lists this kind runs, from zero-key.json or the defaults. A list the kind needs may not be empty. */
-const commandsFor = (kind: Kind, config: ZeroKeyConfig | undefined, inPlace: boolean) =>
+/** The command lists this kind runs, from the config or the defaults. A list the kind needs may not be empty. */
+const commandsFor = (kind: Kind, config: RowConfig | undefined, inPlace: boolean) =>
   Effect.gen(function*() {
     const desktop = kind === "app" && config?.desktop === true
     const needed: Array<Step> = inPlace ? [] : ["install"]
@@ -152,16 +178,163 @@ const commandsFor = (kind: Kind, config: ZeroKeyConfig | undefined, inPlace: boo
     }
     for (const step of needed) {
       if (lists[step].length === 0) {
-        return yield* new CheckError({ reason: `"${step}" in zero-key.json is empty. Kind ${kind}${desktop ? " (desktop)" : ""} needs at least one ${step} command` })
+        return yield* new CheckError({ reason: `"${step}" in the config is empty. Kind ${kind}${desktop ? " (desktop)" : ""} needs at least one ${step} command` })
       }
     }
     const requiredKeys = config?.requiredKeys ?? []
     if (kind === "central-service" && requiredKeys.length === 0) {
-      return yield* new CheckError({ reason: `kind central-service needs "requiredKeys" in zero-key.json: the keys it must refuse to start without, for example ["DEEPGRAM_API_KEY"]` })
+      return yield* new CheckError({ reason: `kind central-service needs "requiredKeys" in zero-key.json or the repos.json row config: the keys it must refuse to start without, for example ["DEEPGRAM_API_KEY"]` })
     }
     return { ...lists, desktop, requiredKeys }
   })
 
+
+/** A row that repos.json excepts: never run, reported as `skipped` with the row's reason. */
+export const skippedResult = (label: string, kind: Kind | undefined, reason: string): CheckResult => ({
+  repo: label,
+  kind: kind ?? null,
+  mode: "fresh-copy",
+  verdict: "skipped",
+  reason: `exception: ${reason}`,
+  notes: ["not run: the repos.json row has an exception"],
+  steps: [],
+  outputTail: [],
+  durationMs: 0
+})
+
+type Git = ReturnType<typeof gitRunner>
+
+/**
+ * The commit to check out in the copy of the local checkout `dir`: undefined for `head`, else the fetched
+ * default branch. origin/HEAD first; a checkout with no origin/HEAD falls back to origin/main, then origin/master.
+ */
+const refCommit = (git: Git, dir: string, ref: Ref | undefined, notes: Array<string>, what: string) =>
+  Effect.gen(function*() {
+    if (ref !== "origin-default") return undefined
+    for (const name of DEFAULT_BRANCH_REFS) {
+      const sha = git(dir, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]).stdout.trim()
+      if (sha) {
+        notes.push(`${what}: checked ${name} at ${sha.slice(0, 12)}, not the local HEAD`)
+        return sha
+      }
+    }
+    return yield* new CheckError({ reason: `${dir} has no fetched default branch (origin/HEAD, origin/main or origin/master). Run \`git fetch origin\` there` })
+  })
+
+/** Move a fresh clone to `sha`, detached. */
+const checkoutCommit = (git: Git, dest: string, sha: string, what: string) =>
+  git(dest, ["checkout", "--quiet", "--detach", sha]).status === 0
+    ? Effect.void
+    : Effect.fail(new CheckError({ reason: `cannot check out ${sha.slice(0, 12)} in the copy of ${what}` }))
+
+/** A fresh copy: the dir that was cloned into, and the repo's subdir inside it. */
+interface Copy {
+  readonly scanRoot: string
+  readonly subdir: string
+  /** What was cloned, for messages. */
+  readonly top: string
+}
+
+/** Clone the repo's git toplevel HEAD into `dest`. A project in a monorepo subdir works in the same subdir of the clone. */
+const repoCopy = (git: Git, repoDir: string, dest: string, notes: Array<string>, ref: Ref | undefined) =>
+  Effect.gen(function*() {
+    if (git(repoDir, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() !== "true") {
+      return yield* new CheckError({ reason: `${repoDir} is not a git repo. Commit it, or pass --in-place` })
+    }
+    const top = git(repoDir, ["rev-parse", "--show-toplevel"]).stdout.trim()
+    if (!top) return yield* new CheckError({ reason: `cannot find the git toplevel of ${repoDir}` })
+    const subdir = relative(realpathSync(top), realpathSync(repoDir))
+    if (git(repoDir, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes are not in the fresh copy")
+    const sha = yield* refCommit(git, top, ref, notes, "repo")
+    const clone = git(dirname(dest), ["clone", "--quiet", "--local", "--no-hardlinks", top, dest])
+    if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
+    if (sha) yield* checkoutCommit(git, dest, sha, top)
+    if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
+    if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
+    const copy: Copy = { scanRoot: dest, subdir, top }
+    return copy
+  })
+
+/**
+ * A fresh copy of a meta-workspace: clone the workspace repo's HEAD, then each member in its committed
+ * `members.json` from the member's local checkout, then copy each declared input from the local checkout.
+ * Members are shallow clones of HEAD (`--depth 1` over file://), so a member with a large history copies only its tree.
+ */
+const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest: string, notes: Array<string>, ref: Ref | undefined) =>
+  Effect.gen(function*() {
+    if (!existsSync(workspace.root)) return yield* new CheckError({ reason: `workspace ${workspace.root} does not exist` })
+    const wsRoot = realpathSync(workspace.root)
+    if (git(wsRoot, ["rev-parse", "--show-toplevel"]).stdout.trim() !== wsRoot) {
+      return yield* new CheckError({ reason: `workspace ${wsRoot} is not the toplevel of a git repo` })
+    }
+    const subdir = relative(wsRoot, realpathSync(repoDir))
+    if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its workspace ${wsRoot}` })
+    if (git(wsRoot, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes in the workspace repo are not in the fresh copy")
+    const wsSha = yield* refCommit(git, wsRoot, ref, notes, "workspace")
+    const clone = git(dirname(dest), ["clone", "--quiet", "--local", "--no-hardlinks", wsRoot, dest])
+    if (clone.status !== 0) return yield* new CheckError({ reason: `git clone of the workspace failed: ${clone.stderr.trim()}` })
+    if (wsSha) yield* checkoutCommit(git, dest, wsSha, wsRoot)
+
+    const membersFile = join(dest, "members.json")
+    if (!existsSync(membersFile)) return yield* new CheckError({ reason: `the workspace ${wsRoot} has no committed members.json` })
+    const members = yield* Schema.decodeUnknownEffect(MembersFileJson)(readFileSync(membersFile, "utf8")).pipe(
+      Effect.mapError((issue) => new CheckError({ reason: `invalid members.json in ${wsRoot}: ${issue.message}` }))
+    )
+    const cloned: Array<string> = []
+    for (const member of members) {
+      const source = join(wsRoot, member.dir)
+      const target = join(dest, member.dir)
+      if (git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
+        return yield* new CheckError({ reason: `workspace member ${member.dir} has no local git checkout at ${source}` })
+      }
+      if (existsSync(target)) return yield* new CheckError({ reason: `workspace member ${member.dir} is tracked in the workspace repo; it must be a separate repo` })
+      if (git(source, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push(`uncommitted changes in member ${member.dir} are not in the fresh copy`)
+      const sha = yield* refCommit(git, source, ref, notes, `member ${member.dir}`)
+      const run = git(dest, ["clone", "--quiet", "--no-local", "--depth", "1", ...(sha ? ["--no-checkout"] : []), pathToFileURL(source).href, target])
+      if (run.status !== 0) return yield* new CheckError({ reason: `git clone of member ${member.dir} failed: ${run.stderr.trim()}` })
+      if (sha) {
+        // A shallow clone holds only the source's HEAD. Fetch the default-branch commit, then check it out.
+        const fetch = git(target, ["fetch", "--quiet", "--depth", "1", "origin", sha])
+        if (fetch.status !== 0) return yield* new CheckError({ reason: `cannot copy ${sha.slice(0, 12)} of member ${member.dir}: ${fetch.stderr.trim()}` })
+        yield* checkoutCommit(git, target, sha, `member ${member.dir}`)
+      }
+      cloned.push(member.dir)
+    }
+    notes.push(`workspace: cloned ${wsRoot} and its members (${cloned.join(", ")}) at ${ref === "origin-default" ? "the fetched default branch" : "HEAD"}${subdir ? `, checking ${subdir}` : ""}`)
+
+    for (const input of workspace.inputs) {
+      const source = join(wsRoot, input)
+      if (!existsSync(source)) return yield* new CheckError({ reason: `declared workspace input ${input} is missing from ${wsRoot}` })
+      if (lstatSync(source).isSymbolicLink()) return yield* new CheckError({ reason: `declared workspace input ${input} is a symlink; it must be a real file or dir` })
+      cpSync(source, join(dest, input), { recursive: true, verbatimSymlinks: true })
+    }
+    if (workspace.inputs.length > 0) notes.push(`copied declared inputs from the local workspace checkout, not from git HEAD: ${workspace.inputs.join(", ")}`)
+    const copy: Copy = { scanRoot: dest, subdir, top: wsRoot }
+    return copy
+  })
+
+/**
+ * Each part of the subdir must be a real directory in the copy, never a symlink, so the check cannot
+ * load config or run commands outside the fresh copy.
+ */
+const realSubdir = (scanRoot: string, subdir: string, top: string) =>
+  Effect.gen(function*() {
+    const workDir = join(scanRoot, subdir)
+    if (!existsSync(workDir)) return yield* new CheckError({ reason: `${subdir} is not in the committed HEAD of ${top}` })
+    let at = scanRoot
+    for (const part of subdir.split(sep).filter((p) => p.length > 0)) {
+      at = join(at, part)
+      const stat = lstatSync(at)
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        return yield* new CheckError({ reason: `${subdir} is not a real directory in the committed HEAD of ${top}: ${relative(scanRoot, at)} is a symlink or a file` })
+      }
+    }
+    const real = realpathSync(workDir)
+    const realRoot = realpathSync(scanRoot)
+    if (real !== realRoot && !real.startsWith(realRoot + sep)) {
+      return yield* new CheckError({ reason: `${subdir} is not a real directory in the committed HEAD of ${top}: it resolves outside the clone` })
+    }
+  })
 
 /** Check one repo. Never fails: every problem becomes a result with verdict `fail` or `error`. */
 export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<CheckResult> => {
@@ -193,7 +366,12 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
 
   const program = Effect.gen(function*() {
     if (!existsSync(repoDir) || !statSync(repoDir).isDirectory()) return yield* new CheckError({ reason: `${repoDir} is not a directory` })
-    if (options.kind === "no-code") return noCode()
+    // A no-code repo needs no copy, and may not be a git repo. A committed zero-key.json could still name another kind.
+    const earlyKind = options.kind ?? (existsSync(join(repoDir, "zero-key.json")) ? undefined : options.rowConfig?.kind ?? options.fallbackKind)
+    if (earlyKind === "no-code") {
+      kind = earlyKind
+      return noCode()
+    }
 
     const root = yield* tempRoot
     const child = buildChildEnv(host, join(root, "home"), join(root, "tmp"), findNodes(host))
@@ -205,40 +383,22 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     // A project in a monorepo subdir: clone the git toplevel, and work in the same subdir of the clone.
     let workDir = repoDir
     let scanRoot = repoDir
+    let installDir = repoDir
     if (!options.inPlace) {
-      if (git(repoDir, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() !== "true") {
-        return yield* new CheckError({ reason: `${repoDir} is not a git repo. Commit it, or pass --in-place` })
-      }
-      const top = git(repoDir, ["rev-parse", "--show-toplevel"]).stdout.trim()
-      if (!top) return yield* new CheckError({ reason: `cannot find the git toplevel of ${repoDir}` })
-      const subdir = relative(realpathSync(top), realpathSync(repoDir))
-      if (git(repoDir, ["status", "--porcelain", "--untracked-files=no"]).stdout.trim()) notes.push("uncommitted changes are not in the fresh copy")
-      scanRoot = join(root, "repo")
-      const clone = git(root, ["clone", "--quiet", "--local", "--no-hardlinks", top, scanRoot])
-      if (clone.status !== 0) return yield* new CheckError({ reason: `git clone failed: ${clone.stderr.trim()}` })
-      if (subdir.split(sep).includes("..") || isAbsolute(subdir)) return yield* new CheckError({ reason: `${repoDir} is outside its git toplevel ${top}` })
-      workDir = join(scanRoot, subdir)
-      if (subdir) notes.push(`monorepo: cloned ${top}, checking ${subdir}`)
-      if (!existsSync(workDir)) return yield* new CheckError({ reason: `${subdir} is not in the committed HEAD of ${top}` })
-      // Each part of the subdir must be a real directory in the clone, never a symlink, so the
-      // check cannot load config or run commands outside the fresh copy.
-      let at = scanRoot
-      for (const part of subdir.split(sep).filter((p) => p.length > 0)) {
-        at = join(at, part)
-        const stat = lstatSync(at)
-        if (stat.isSymbolicLink() || !stat.isDirectory()) {
-          return yield* new CheckError({ reason: `${subdir} is not a real directory in the committed HEAD of ${top}: ${relative(scanRoot, at)} is a symlink or a file` })
-        }
-      }
-      const real = realpathSync(workDir)
-      const realRoot = realpathSync(scanRoot)
-      if (real !== realRoot && !real.startsWith(realRoot + sep)) {
-        return yield* new CheckError({ reason: `${subdir} is not a real directory in the committed HEAD of ${top}: it resolves outside the clone` })
-      }
+      const copy = options.workspace
+        ? yield* workspaceCopy(git, repoDir, options.workspace, join(root, "repo"), notes, options.ref)
+        : yield* repoCopy(git, repoDir, join(root, "repo"), notes, options.ref)
+      scanRoot = copy.scanRoot
+      workDir = join(scanRoot, copy.subdir)
+      installDir = options.workspace ? scanRoot : workDir
+      yield* realSubdir(scanRoot, copy.subdir, copy.top)
     }
 
-    const config = yield* loadConfig(workDir)
-    const chosen = options.kind ?? config?.kind
+    const fileConfig = yield* loadConfig(workDir)
+    if (fileConfig && options.rowConfig) notes.push("config from the committed zero-key.json; the repos.json row config is not used")
+    else if (options.rowConfig) notes.push("config from the repos.json row")
+    const config: RowConfig | undefined = fileConfig ?? options.rowConfig
+    const chosen = options.kind ?? config?.kind ?? options.fallbackKind
     if (!chosen) return yield* missingKind(repoDir)
     kind = chosen
     if (chosen === "no-code") return noCode()
@@ -257,7 +417,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
 
     const health = config?.health
     if (chosen === "app" && !commands.desktop && !health) {
-      return yield* new CheckError({ reason: `kind app needs a health URL. Add "health": {"url": "http://localhost:<port>"} to zero-key.json` })
+      return yield* new CheckError({ reason: `kind app needs a health URL. Add "health": {"url": "http://localhost:<port>"} to zero-key.json or the repos.json row config` })
     }
     const busy = health ? yield* probe(health.url) : undefined
     if (health && busy !== undefined && chosen !== "library-cli" && !commands.desktop) {
@@ -266,7 +426,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
 
     if (!options.inPlace) {
       for (const command of commands.install) {
-        const step = yield* runStep(command, workDir, env, log, STEP_TIMEOUT_MS)
+        const step = yield* runStep(command, installDir, env, log, STEP_TIMEOUT_MS)
         steps.push(step)
         yield* failIfNonZero(step, "install")
       }

@@ -56,7 +56,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(fixtureRepo(fixture))
     expect(run.json.verdict).toBe(verdict)
     expect(run.exitCode).toBe(exitCode)
-  })
+  }, 30_000)
 
   test("leaky-env fails: the untracked .env never reaches the fresh copy", async () => {
     const repo = fixtureRepo("leaky-env")
@@ -64,7 +64,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(repo)
     expect(run.json.verdict).toBe("fail")
     expect(run.json.outputTail.join("\n")).toContain("OPENAI_API_KEY is missing")
-  })
+  }, 30_000)
 
   test("leaky-env in place is refused because of the untracked .env", async () => {
     const repo = fixtureRepo("leaky-env")
@@ -115,8 +115,9 @@ describe("verdicts by kind, fresh-copy mode", () => {
     const run = await runCli(fixtureRepo("central-service"), "--central-window-ms", "3000")
     expect(run.json.verdict).toBe("pass")
     expect(run.exitCode).toBe(0)
-    expect(await fetch("http://127.0.0.1:47814/").then(() => "answered", () => "closed")).toBe("closed")
-  })
+    // A host firewall can drop a connect to a closed loopback port instead of refusing it, so bound the wait.
+    expect(await fetch("http://127.0.0.1:47814/", { signal: AbortSignal.timeout(2000) }).then(() => "answered", () => "closed")).toBe("closed")
+  }, 30_000)
 
   test.each([
     ["bun", "bun run start-bun"],

@@ -145,7 +145,7 @@ After=network-online.target
 Type=oneshot
 # systemd gives user units a minimal PATH. The sweep and its checks need bun, node, git and gh.
 # On dev-01 (checked 2026-12-05): bun in ~/.bun/bin, gh in /usr/local/bin (both also linked in ~/.local/bin),
-# node 22 and git in /usr/bin. ~/.cargo/bin is for Rust rows (annotator); dev-01 has no cargo yet.
+# node 22 and git in /usr/bin. ~/.cargo/bin is for Rust rows (parley); dev-01 has no cargo yet.
 Environment=PATH=%h/.bun/bin:%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 WorkingDirectory=%h/workspace/codebases/codecaine/tools/zero-key-check
 ExecStart=%h/.bun/bin/bun scripts/sweep.ts --out %h/.local/state/zero-key-sweep

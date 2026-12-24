@@ -384,9 +384,10 @@ describe("runStep reports how the command itself ended", () => {
   })
 })
 
-test("a slow app that needs over 2 s for each answer passes within its health timeout", async () => {
+// 2200 ms: the answer arrives while the check pauses between two short probes.
+test.each([2200, 3000])("a slow app that needs %i ms for each answer passes within its health timeout", async (ms) => {
   const repo = fixtureRepo("clean-app", (dir) => {
-    writeFileSync(join(dir, "server.ts"), "Bun.serve({ hostname: \"127.0.0.1\", port: 47811, fetch: async () => { await Bun.sleep(3000); return new Response(\"ok\") } })\n")
+    writeFileSync(join(dir, "server.ts"), `Bun.serve({ hostname: "127.0.0.1", port: 47811, fetch: async () => { await Bun.sleep(${ms}); return new Response("ok") } })\n`)
     writeFileSync(join(dir, "zero-key.json"), JSON.stringify({ kind: "app", dev: ["bun server.ts"], health: { url: "http://127.0.0.1:47811/", timeoutSec: 12 } }))
   })
   const run = await runCli(repo)

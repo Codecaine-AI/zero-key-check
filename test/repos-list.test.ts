@@ -358,11 +358,14 @@ describe("weekly sweep", () => {
     expect(results.map((r) => [r.repo, r.kind, r.verdict])).toEqual([["lib", "library-cli", "fail"], ["docs", "no-code", "pass"]])
   }, 60_000)
 
-  test("after origin renames its default branch, it checks the new default branch", async () => {
+  test.each([
+    ["a full clone", []],
+    ["a single-branch clone", ["--single-branch"]]
+  ])("after origin renames its default branch, it checks the new default branch: %s", async (_name, cloneArgs) => {
     const workspace = mkdtempSync(join(WORK, "sweep-rename-"))
     const upstream = repoAt(workspace, "upstream", "clean-lib")
     git(upstream, "branch", "-m", "main", "master")
-    git(workspace, "clone", "-q", upstream, "lib")
+    git(workspace, "clone", "-q", ...cloneArgs, upstream, "lib")
     git(upstream, "checkout", "-q", "-b", "main")
     breakAdd(upstream)
     const results = await drySweep(workspace, [{ repo: "lib", kind: "library-cli" }])

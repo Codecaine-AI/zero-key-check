@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { decideAction, issueBody, type SweepRow } from "../src/sweep.ts"
@@ -205,6 +205,13 @@ describe("sweep issue", () => {
     expect(decideAction(green, [{ number: 3, state: "CLOSED" }], "t")._tag).toBe("Nothing")
   })
 
+  test("a row skipped by platform is not counted as skipped by exception", () => {
+    const skipped: ReadonlyArray<SweepRow> = [...rows, { repo: "m", kind: "app", verdict: "skipped", reason: "platform: runs only on darwin", outputTail: [] }]
+    expect(issueBody(skipped, "t")).toContain("2 skipped.")
+    const green = skipped.filter((r) => r.verdict !== "fail")
+    expect(decideAction(green, [{ number: 7, state: "OPEN" }], "t")).toMatchObject({ _tag: "Close", comment: expect.stringContaining("(1 pass, 2 skipped)") })
+  })
+
   const busy: SweepRow = { repo: "d", kind: "app", verdict: "port-busy", reason: "http://127.0.0.1:4888/ already answers", outputTail: [] }
 
   test("a run with a not-checked row never closes the issue, and leaves its state as it is", () => {
@@ -253,6 +260,26 @@ describe("weekly sweep", () => {
     expect(stdout).toContain("| lost | error |")
     // The local checkout is never moved.
     expect(spawnSync("git", ["rev-parse", "HEAD"], { cwd: local, encoding: "utf8" }).stdout).toBe(localHead)
+  }, 60_000)
+
+  test("--workspace with no value is a usage error, and the --dry-run after it never lets gh run", async () => {
+    const dir = mkdtempSync(join(WORK, "sweep-args-"))
+    const list = join(dir, "list.json")
+    writeFileSync(list, JSON.stringify({ rows: [] }))
+    // A stand-in gh that records each call and reports no issues.
+    const bin = join(dir, "bin")
+    mkdirSync(bin)
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$@" >> "${join(dir, "gh-calls.txt")}"\necho "[]"\n`, { mode: 0o755 })
+    const child = Bun.spawn([process.execPath, SWEEP, "--out", join(dir, "out"), "--repos", list, "--workspace", "--dry-run"], {
+      cwd: WORK,
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: mkdtempSync(join(WORK, "home-")) },
+      stdout: "pipe",
+      stderr: "pipe"
+    })
+    const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited])
+    expect(existsSync(join(dir, "gh-calls.txt"))).toBe(false)
+    expect(exitCode).toBe(2)
+    expect(stderr).toContain("--workspace needs a dir")
   }, 60_000)
 
   test("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {

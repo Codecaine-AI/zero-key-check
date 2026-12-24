@@ -511,25 +511,29 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         const deadline = Date.now() + timeoutMs
         let exitCode: number | undefined
         running.exit.then((code) => (exitCode = code))
-        // An app can need longer than one short probe to answer. So one patient probe stays open beside the short ones.
-        let patient: { status?: number | undefined; done: boolean } = { done: true }
+        // An app can need longer than one short probe to answer. So one patient probe stays open beside the short ones,
+        // and a 200 from either one counts, whenever it arrives.
+        let healthy = false
+        let patientOpen = false
         while (Date.now() < deadline) {
-          if (patient.done) {
-            const current: typeof patient = { done: false }
-            patient = current
+          if (!patientOpen) {
+            patientOpen = true
             yield* probe(url, deadline - Date.now()).pipe(
-              Effect.map((status) => Object.assign(current, { status, done: true })),
+              Effect.map((status) => {
+                patientOpen = false
+                if (status === 200) healthy = true
+              }),
               Effect.forkScoped
             )
           }
-          const short = yield* probe(url)
-          const status = patient.status === 200 ? 200 : short
-          if (status === 200) return result("pass", `${url} answered HTTP 200`)
+          const status = yield* probe(url)
+          if (status === 200 || healthy) return result("pass", `${url} answered HTTP 200`)
           if (exitCode !== undefined) {
             return result("fail", `\`${running.command}\` exited ${exitCode} before ${url} answered`)
           }
           yield* Effect.sleep(status === undefined ? 500 : 1000)
         }
+        if (healthy) return result("pass", `${url} answered HTTP 200`)
         return result("fail", `${url} did not answer HTTP 200 within ${timeoutMs / 1000} s`)
       }
       case "central-service": {

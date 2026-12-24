@@ -250,8 +250,7 @@ const program = Effect.gen(function*() {
         ? incomplete(action.notChecked.length)
         : `dry run: a real run opens or updates the issue "${ISSUE_TITLE}" with this body (gh was not called)`
     )
-    if (action._tag === "Create" || action._tag === "Update") yield* Console.log(`\n${action.body}`)
-    if (action._tag === "Close") yield* Console.log(`\n${action.comment}`)
+    if (action._tag === "Create") yield* Console.log(`\n${action.body}`)
     return
   }
   switch (action._tag) {

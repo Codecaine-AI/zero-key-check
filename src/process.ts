@@ -33,10 +33,6 @@ export class OutputLog {
     this.flush()
     return this.lines.slice(-count)
   }
-  text(): string {
-    this.flush()
-    return this.lines.join("\n")
-  }
   private push(line: string): void {
     this.lines.push(line)
     if (this.lines.length > this.keep) this.lines.shift()
@@ -161,11 +157,6 @@ export const probe = (url: string): Effect.Effect<number | undefined> =>
     Effect.orElseSucceed(() => undefined)
   )
 
-/**
- * Whether another listener holds the socket the app needs: the host and port of its health URL.
- * A server that does not answer HTTP (or answers only on another path) still makes the app fail with EADDRINUSE.
- * So try to bind that host and port, then let it go at once. A listener on another address does not count.
- */
 /** True when `host:port` cannot be bound because another socket holds it. Other bind errors count as free. */
 const bindHeld = (host: string, port: number): Effect.Effect<boolean> =>
   Effect.callback<boolean>((resume) => {
@@ -190,7 +181,8 @@ const connectAccepted = (host: string, port: number): Effect.Effect<boolean> =>
 
 /**
  * True when the health URL's address is already held: a bind on it fails, or a TCP connect to it is accepted. `localhost` can reach either loopback address,
- * so it is held when 127.0.0.1 or ::1 is held.
+ * so it is held when 127.0.0.1 or ::1 is held. A server that does not answer HTTP still makes the app fail with
+ * EADDRINUSE. A listener on another address does not count.
  */
 export const portHeld = (url: URL): Effect.Effect<boolean> => {
   const port = Number(url.port || (url.protocol === "https:" ? 443 : 80))

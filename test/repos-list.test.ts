@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process"
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { skippedResult } from "../src/check.ts"
+import { formatTable } from "../src/report.ts"
 import { decideAction, issueBody, type SweepRow } from "../src/sweep.ts"
 
 const SWEEP = join(import.meta.dir, "..", "scripts", "sweep.ts")
@@ -210,6 +212,7 @@ describe("sweep issue", () => {
     expect(issueBody(skipped, "t")).toContain("2 skipped.")
     const green = skipped.filter((r) => r.verdict !== "fail")
     expect(decideAction(green, [{ number: 7, state: "OPEN" }], "t")).toMatchObject({ _tag: "Close", comment: expect.stringContaining("(1 pass, 2 skipped)") })
+    expect(formatTable([skippedResult("m", "app", "runs only on darwin", "platform")])).toEndWith("0/0 passed, 1 skipped")
   })
 
   const busy: SweepRow = { repo: "d", kind: "app", verdict: "port-busy", reason: "http://127.0.0.1:4888/ already answers", outputTail: [] }

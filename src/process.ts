@@ -181,7 +181,7 @@ const connectAccepted = (host: string, port: number): Effect.Effect<boolean> =>
 
 /**
  * True when the health URL's address is already held: a bind on it fails, or a TCP connect to it is accepted. `localhost` can reach either loopback address,
- * so it is held when 127.0.0.1 or ::1 is held. A server that does not answer HTTP still makes the app fail with
+ * so it is held when 127.0.0.1 or ::1 is held. A server that does not answer HTTP can make the app fail with
  * EADDRINUSE. A listener on another address does not count.
  */
 export const portHeld = (url: URL): Effect.Effect<boolean> => {

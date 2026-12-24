@@ -58,7 +58,7 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
       switch (arg) {
         case "--out": out = value(); break
         case "--repos": repos = value() ?? ""; break
-        case "--workspace": workspace = value(); break
+        case "--workspace": workspace = value(); if (!workspace) return yield* new UsageError({ message: "--workspace needs a dir" }); break
         case "--dry-run": dryRun = true; break
         default: return yield* new UsageError({ message: `unknown argument ${arg}` })
       }

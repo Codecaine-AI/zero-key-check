@@ -56,7 +56,7 @@ export const issueBody = (rows: ReadonlyArray<SweepRow>, ranAt: string): string 
     `The weekly zero-key sweep found ${failing.length} failing or error row(s) in repos.json.`,
     "",
     `Run: ${ranAt}. Totals: ${count(rows, "pass")} pass, ${count(rows, "fail")} fail, ${count(rows, "error")} error, ` +
-    `${count(rows, "port-busy")} port-busy, ${count(rows, "skipped")} skipped by exception.`,
+    `${count(rows, "port-busy")} port-busy, ${count(rows, "skipped")} skipped.`,
     "",
     "| repo | verdict | reason | last output line |",
     "|---|---|---|---|",
@@ -70,7 +70,7 @@ export const issueBody = (rows: ReadonlyArray<SweepRow>, ranAt: string): string 
 
 export const closeComment = (rows: ReadonlyArray<SweepRow>, ranAt: string): string =>
   `The zero-key sweep of ${ranAt} found no failing or error rows and checked every row (${count(rows, "pass")} pass, ` +
-  `${count(rows, "skipped")} skipped by exception). Closing.`
+  `${count(rows, "skipped")} skipped). Closing.`
 
 export interface ExistingIssue {
   readonly number: number

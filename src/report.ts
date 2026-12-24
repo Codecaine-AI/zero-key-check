@@ -22,11 +22,11 @@ export const formatTable = (results: ReadonlyArray<CheckResult>): string => {
   const line = (cells: ReadonlyArray<string>) => cells.map((c, i) => (i < 3 ? pad(c, widths[i]!) : c)).join("  ")
   const passed = results.filter((r) => r.verdict === "pass").length
   const skipped = results.filter((r) => r.verdict === "skipped").length
-  const summary = `${passed}/${results.length - skipped} passed${skipped > 0 ? `, ${skipped} skipped by exception` : ""}`
+  const summary = `${passed}/${results.length - skipped} passed${skipped > 0 ? `, ${skipped} skipped` : ""}`
   return [line(head), line(widths.map((w) => "-".repeat(w)).concat("------")), ...rows.map(line), "", summary].join("\n")
 }
 
-/** 0 when every check passed or was skipped by exception, 1 when any failed or errored, 3 when the only misses are busy ports. */
+/** 0 when every check passed or was skipped, 1 when any failed or errored, 3 when the only misses are busy ports. */
 export const exitCodeFor = (results: ReadonlyArray<CheckResult>): number => {
   if (results.some((r) => r.verdict === "fail" || r.verdict === "error")) return 1
   if (results.some((r) => r.verdict === "port-busy")) return 3

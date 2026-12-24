@@ -51,7 +51,6 @@ export const WorkspaceSpec = Schema.Struct({
   /** Ignored paths in the local workspace checkout to copy into the fresh copy, for example `.mirror`. */
   inputs: Schema.optional(Schema.Array(InsidePath))
 })
-export type WorkspaceSpec = typeof WorkspaceSpec.Type
 
 /** `members.json` at a meta-workspace root: the member repos, each a dir relative to that root. */
 export const MembersFile = Schema.Array(Schema.Struct({ dir: InsidePath }))
@@ -81,7 +80,6 @@ export type AuditRow = typeof AuditRow.Type
 
 /** repos.json, or an audit file: `{ rows: [{ repo, kind, ... }] }`, with `repo` relative to the workspace root. */
 export const AuditFile = Schema.Struct({ rows: Schema.Array(AuditRow) })
-export type AuditFile = typeof AuditFile.Type
 
 export const ZeroKeyConfigJson = Schema.fromJsonString(ZeroKeyConfig)
 export const AuditFileJson = Schema.fromJsonString(AuditFile)

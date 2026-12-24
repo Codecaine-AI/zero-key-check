@@ -95,6 +95,16 @@ export const loadConfig = (dir: string): Effect.Effect<ZeroKeyConfig | undefined
   )
 }
 
+/**
+ * Whether the repo has a `zero-key.json` where the check will read it: the working tree in place, else the commit
+ * that a fresh copy checks out. A dir with no such commit, such as a plain folder, is read as it is.
+ */
+const hasConfig = (git: Git, repoDir: string, options: Pick<CheckOptions, "inPlace" | "ref">): boolean => {
+  const refs = options.inPlace ? [] : options.ref === "origin-default" ? DEFAULT_BRANCH_REFS : ["HEAD"]
+  const ref = refs.find((name) => git(repoDir, ["rev-parse", "--verify", "--quiet", `${name}^{commit}`]).status === 0)
+  return ref === undefined ? existsSync(join(repoDir, "zero-key.json")) : git(repoDir, ["cat-file", "-e", `${ref}:./zero-key.json`]).status === 0
+}
+
 const missingKind = (repoDir: string) =>
   new CheckError({
     reason: `no kind for ${repoDir}. Pass --kind <${KINDS.join("|")}>, or add zero-key.json at the repo root, ` +
@@ -387,7 +397,8 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
   const program = Effect.gen(function*() {
     if (!existsSync(repoDir) || !statSync(repoDir).isDirectory()) return yield* new CheckError({ reason: `${repoDir} is not a directory` })
     // A no-code repo needs no copy, and may not be a git repo. A committed zero-key.json could still name another kind.
-    const earlyKind = options.kind ?? (existsSync(join(repoDir, "zero-key.json")) ? undefined : options.rowConfig?.kind ?? options.fallbackKind)
+    const rowKind = options.rowConfig?.kind ?? options.fallbackKind
+    const earlyKind = options.kind ?? (rowKind === "no-code" && hasConfig(gitRunner({ PATH: host.path }), repoDir, options) ? undefined : rowKind)
     if (earlyKind === "no-code") {
       kind = earlyKind
       return noCode()
@@ -500,8 +511,19 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
         const deadline = Date.now() + timeoutMs
         let exitCode: number | undefined
         running.exit.then((code) => (exitCode = code))
+        // An app can need longer than one short probe to answer. So one patient probe stays open beside the short ones.
+        let patient: { status?: number | undefined; done: boolean } = { done: true }
         while (Date.now() < deadline) {
-          const status = yield* probe(url)
+          if (patient.done) {
+            const current: typeof patient = { done: false }
+            patient = current
+            yield* probe(url, deadline - Date.now()).pipe(
+              Effect.map((status) => Object.assign(current, { status, done: true })),
+              Effect.forkScoped
+            )
+          }
+          const short = yield* probe(url)
+          const status = patient.status === 200 ? 200 : short
           if (status === 200) return result("pass", `${url} answered HTTP 200`)
           if (exitCode !== undefined) {
             return result("fail", `\`${running.command}\` exited ${exitCode} before ${url} answered`)

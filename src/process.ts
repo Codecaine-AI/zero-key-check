@@ -4,6 +4,7 @@
  */
 import { spawn } from "node:child_process"
 import { connect, createServer } from "node:net"
+import { constants } from "node:os"
 import * as Data from "effect/Data"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
@@ -42,10 +43,14 @@ export class OutputLog {
   }
 }
 
-/** A started command. `exit` resolves with the exit code (128 + signal number for a signal). */
+/**
+ * A started command. `exited` resolves with the exit code (128 + signal number for a signal) when the command itself ends.
+ * `exit` resolves with the same code once its output has closed too, which a child it left in the background can delay.
+ */
 export interface Running {
   readonly command: string
   readonly pid: number | undefined
+  readonly exited: Promise<number>
   readonly exit: Promise<number>
 }
 
@@ -66,8 +71,6 @@ export const argvFor = (command: string, path: string, cwd: string): ReadonlyArr
   if (!SHELL_META.test(command) && program) return [program, ...words.slice(1)]
   return ["/bin/sh", "-c", command]
 }
-
-const SIGNALS: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 }
 
 const groupAlive = (pid: number): boolean => {
   try {
@@ -113,14 +116,13 @@ export const start = (
         const child = spawn(program ?? "/bin/sh", args, { cwd, env: { ...env }, detached: true, stdio: ["ignore", "pipe", "pipe"] })
         child.stdout?.setEncoding("utf8").on("data", (chunk: string) => log.write(chunk))
         child.stderr?.setEncoding("utf8").on("data", (chunk: string) => log.write(chunk))
-        const exit = new Promise<number>((resolve) => {
-          child.on("error", (error) => {
-            log.note(`spawn failed: ${error.message}`)
-            resolve(127)
+        child.on("error", (error) => log.note(`spawn failed: ${error.message}`))
+        const codeOn = (event: "exit" | "close") =>
+          new Promise<number>((resolve) => {
+            child.on("error", () => resolve(127))
+            child.on(event, (code: number | null, signal: NodeJS.Signals | null) => resolve(code ?? 128 + (signal ? constants.signals[signal] : 0)))
           })
-          child.on("close", (code, signal) => resolve(code ?? 128 + (signal ? SIGNALS[signal] ?? 0 : 0)))
-        })
-        return { command: resolved, pid: child.pid, exit }
+        return { command: resolved, pid: child.pid, exited: codeOn("exit"), exit: codeOn("close") }
       },
       catch: (cause) => new SpawnError({ command, cause })
     }),
@@ -134,6 +136,9 @@ export interface StepResult {
   readonly durationMs: number
 }
 
+/** How long a step waits for the last output of a command that has exited. A child left in the background can hold it open. */
+const DRAIN_MS = 1000
+
 /** Run `command` to its end, or until `timeoutMs`. The group is killed either way. */
 export const runStep = (
   command: string,
@@ -146,15 +151,17 @@ export const runStep = (
     Effect.gen(function*() {
       const started = Date.now()
       const running = yield* start(command, cwd, env, log)
-      const code = yield* Effect.promise(() => running.exit).pipe(Effect.timeoutOption(timeoutMs))
+      const code = yield* Effect.promise(() => running.exited).pipe(Effect.timeoutOption(timeoutMs))
+      const durationMs = Date.now() - started
       if (Option.isNone(code)) log.note(`timed out after ${Math.round(timeoutMs / 1000)} s`)
-      return { command: running.command, exitCode: Option.getOrNull(code), durationMs: Date.now() - started }
+      else yield* Effect.promise(() => running.exit).pipe(Effect.timeoutOption(DRAIN_MS))
+      return { command: running.command, exitCode: Option.getOrNull(code), durationMs }
     })
   )
 
-/** The HTTP status that `url` answers with, or undefined when nothing answers within 2 s. */
-export const probe = (url: string): Effect.Effect<number | undefined> =>
-  Effect.tryPromise(() => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(2000) })).pipe(
+/** The HTTP status that `url` answers with, or undefined when nothing answers within `timeoutMs`. */
+export const probe = (url: string, timeoutMs = 2000): Effect.Effect<number | undefined> =>
+  Effect.tryPromise((signal) => fetch(url, { redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) })).pipe(
     Effect.tap((response) => Effect.promise(() => response.body?.cancel() ?? Promise.resolve())),
     Effect.map((response) => response.status),
     Effect.orElseSucceed(() => undefined)

@@ -100,12 +100,21 @@ const isCheckout = (dir: string) => {
   return run.exitCode === 0 && run.stdout.toString().trim() === realpathSync(dir)
 }
 
+/** True when `dir` is in a git checkout that has an `origin` remote. */
+const hasOrigin = (dir: string) =>
+  existsSync(dir) && Bun.spawnSync(["git", "-C", dir, "remote", "get-url", "origin"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode === 0
+
 /** `git fetch --quiet origin` in `dir` with the caller's environment. The reason on failure, else undefined. */
 const fetchOrigin = (dir: string) =>
   Effect.promise(async () => {
     const child = Bun.spawn(["git", "-C", dir, "fetch", "--quiet", "origin"], { stdin: "ignore", stdout: "ignore", stderr: "pipe" })
     const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited])
-    if (exitCode === 0) return undefined
+    if (exitCode === 0) {
+      // A fetch never moves an existing origin/HEAD, so ask origin which branch is its default now.
+      // When origin does not say, or that branch is not fetched here, origin/HEAD stays as it is.
+      await Bun.spawn(["git", "-C", dir, "remote", "set-head", "origin", "--auto"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exited
+      return undefined
+    }
     const last = stderr.trim().split("\n").at(-1) ?? ""
     return `git fetch origin failed in ${dir} (exit ${exitCode})${last ? `: ${last}` : ""}`
   }).pipe(Effect.catchDefect((cause) => Effect.succeed(`git fetch origin failed in ${dir}: ${String(cause)}`)))
@@ -195,8 +204,9 @@ const program = Effect.gen(function*() {
   const args = yield* parseArgs(process.argv.slice(2))
   const ranAt = new Date().toISOString()
 
-  // Refresh each checkout's origin refs, once per dir. Exception, no-code and other-platform rows clone nothing.
-  // The audit still gets those rows and reports them skipped.
+  // Refresh each checkout's origin refs, once per dir. Exception and other-platform rows clone nothing; the audit reports
+  // them skipped. A no-code row can be a plain folder, so it is fetched only when it has an origin: its fetched
+  // zero-key.json can name another kind.
   const list = yield* Effect.try({ try: () => readFileSync(args.repos, "utf8"), catch: () => new SweepError({ message: `cannot read ${args.repos}` }) }).pipe(
     Effect.flatMap((text) => Schema.decodeUnknownEffect(AuditFileJson)(text)),
     Effect.mapError((e) => e instanceof SweepError ? e : new SweepError({ message: `invalid repo list ${args.repos}: ${e.message}` }))
@@ -205,7 +215,8 @@ const program = Effect.gen(function*() {
   const fetched = new Map<string, string | undefined>()
   const fetchErrors = new Map<number, string>()
   for (const [index, row] of list.rows.entries()) {
-    if (row.exception || (row.config?.kind ?? row.kind) === "no-code" || !runsOn(row, process.platform)) continue
+    if (row.exception || !runsOn(row, process.platform)) continue
+    if ((row.config?.kind ?? row.kind) === "no-code" && !hasOrigin(join(workspace, row.repo))) continue
     const failure = yield* refreshRow(row, workspace, fetched)
     if (failure !== undefined) fetchErrors.set(index, failure)
   }

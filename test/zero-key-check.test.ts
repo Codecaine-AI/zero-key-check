@@ -7,7 +7,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { Effect } from "effect"
 import { ALLOWED_ENV_NAMES, pickNode, type NodeCandidate } from "../src/env.ts"
-import { portHeld } from "../src/process.ts"
+import { OutputLog, portHeld, runStep } from "../src/process.ts"
 
 const ROOT = join(import.meta.dir, "..")
 const CLI = join(ROOT, "src", "cli.ts")
@@ -366,6 +366,33 @@ test.concurrent("--audit checks each row relative to the workspace and exits 1 w
     ["codebases/docs", "pass"]
   ])
 })
+
+describe("runStep reports how the command itself ended", () => {
+  const step = (command: string, timeoutMs: number) => Effect.runPromise(runStep(command, WORK, { PATH: process.env.PATH ?? "" }, new OutputLog(), timeoutMs))
+
+  test("a command that exits while a background child holds its output keeps its own exit code", async () => {
+    expect((await step("sleep 20 & exit 0", 3000)).exitCode).toBe(0)
+    expect((await step("sleep 20 & exit 3", 3000)).exitCode).toBe(3)
+  })
+
+  test("a command that runs past the timeout has no exit code", async () => {
+    expect((await step("sleep 20", 500)).exitCode).toBeNull()
+  })
+
+  test("a command killed by any signal exits with 128 plus the signal number", async () => {
+    expect((await step("kill -ABRT $$", 5000)).exitCode).toBe(134)
+  })
+})
+
+test("a slow app that needs over 2 s for each answer passes within its health timeout", async () => {
+  const repo = fixtureRepo("clean-app", (dir) => {
+    writeFileSync(join(dir, "server.ts"), "Bun.serve({ hostname: \"127.0.0.1\", port: 47811, fetch: async () => { await Bun.sleep(3000); return new Response(\"ok\") } })\n")
+    writeFileSync(join(dir, "zero-key.json"), JSON.stringify({ kind: "app", dev: ["bun server.ts"], health: { url: "http://127.0.0.1:47811/", timeoutSec: 12 } }))
+  })
+  const run = await runCli(repo)
+  expect(run.json.reason).toContain("answered HTTP 200")
+  expect(run.json.verdict).toBe("pass")
+}, 30_000)
 
 test("pickNode takes the newest Node at or above 20.19, whatever the PATH order", () => {
   const node = (dir: string, version: NodeCandidate["version"]): NodeCandidate => ({ dir, version })

@@ -177,6 +177,16 @@ describe("workspace member copy", () => {
     expect(atOrigin.results[0]!.notes.some((n) => n.startsWith("member beta: checked origin/main at "))).toBe(true)
   })
 
+  test("a member with no local checkout is an error on its row, and the other rows still run", async () => {
+    const workspace = makeWorkspace()
+    rmSync(join(workspace, "ws", "beta"), { recursive: true })
+    repoAt(workspace, "lib", "clean-lib")
+    const { results, exitCode } = await audit(workspace, [row([".mirror"]), { repo: "lib", kind: "library-cli" }])
+    expect(results.map((r) => [r.repo, r.verdict])).toEqual([["ws/alpha", "error"], ["lib", "pass"]])
+    expect(results[0]!.reason).toContain("workspace member beta has no local git checkout")
+    expect(exitCode).toBe(1)
+  })
+
   test("an ignored path that the row does not declare is not in the copy", async () => {
     const { results } = await audit(makeWorkspace(), [row([])])
     expect(results[0]!.verdict).toBe("fail")

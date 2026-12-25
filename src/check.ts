@@ -302,7 +302,7 @@ const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest
     for (const member of members) {
       const source = join(wsRoot, member.dir)
       const target = join(dest, member.dir)
-      if (git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
+      if (!existsSync(source) || git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
         return yield* new CheckError({ reason: `workspace member ${member.dir} has no local git checkout at ${source}` })
       }
       if (existsSync(target)) return yield* new CheckError({ reason: `workspace member ${member.dir} is tracked in the workspace repo; it must be a separate repo` })

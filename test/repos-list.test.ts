@@ -181,7 +181,31 @@ test.concurrent.each([
   expect(exitCode).toBe(1)
 })
 
-test.concurrent("a row whose commands leave a read-only folder keeps its verdict, a note names the folder left behind, and the other rows still run", async () => {
+test.concurrent("a checkout with over 1 MB of changed file names is still checked, with the note about uncommitted changes", async () => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  const names = Array.from({ length: 5000 }, (_, i) => `${"x".repeat(230)}${i}`)
+  const lib = repoAt(workspace, "lib", "clean-lib", (dir) => names.forEach((name) => writeFileSync(join(dir, name), "")))
+  for (const name of names) rmSync(join(lib, name))
+  const { results } = await audit(workspace, [{ repo: "lib", kind: "library-cli" }])
+  expect(results[0]!.verdict).toBe("pass")
+  expect(results[0]!.notes).toContain("uncommitted changes are not in the fresh copy")
+}, 60_000)
+
+test.concurrent("a command that swaps its temp folder for a link out of it cannot make the cleanup delete there", async () => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  const outside = mkdtempSync(join(WORK, "outside-"))
+  mkdirSync(join(outside, "repo"))
+  writeFileSync(join(outside, "repo", "kept"), "")
+  repoAt(workspace, "lib", "clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))
+  const swap = `root=$(dirname "$HOME"); mv "$root" '${workspace}/moved' && ln -s '${outside}' "$root"`
+  const { results } = await audit(workspace, [{ repo: "lib", kind: "library-cli", config: { install: ["true"], test: [swap] } }])
+  expect(results[0]!.verdict).toBe("pass")
+  expect(existsSync(join(outside, "repo", "kept"))).toBe(true)
+})
+
+// Root can delete from a read-only folder, so there is nothing left behind to see.
+const testAsUser = process.getuid?.() === 0 ? test.skip : test.concurrent
+testAsUser("a row whose commands leave a read-only folder keeps its verdict, a note names the folder left behind, and the other rows still run", async () => {
   const workspace = mkdtempSync(join(WORK, "ws-"))
   const outside = mkdtempSync(join(WORK, "outside-"))
   writeFileSync(join(outside, "kept"), "")
@@ -283,14 +307,20 @@ describe("workspace member copy", () => {
     expect(exitCode).toBe(1)
   })
 
-  test.concurrent("a file at the path of a member is an error on its row, and the other rows still run", async () => {
+  test.concurrent.each([
+    ["the path", "beta"],
+    ["a parent of the path", "packages/beta"]
+  ])("a file at %s of a member is an error on its row, and the other rows still run", async (_name, member) => {
     const workspace = makeWorkspace()
-    rmSync(join(workspace, "ws", "beta"), { recursive: true })
-    writeFileSync(join(workspace, "ws", "beta"), "not a checkout\n")
+    const ws = join(workspace, "ws")
+    rmSync(join(ws, "beta"), { recursive: true })
+    writeFileSync(join(ws, member.split("/")[0]!), "not a checkout\n")
+    writeFileSync(join(ws, "members.json"), JSON.stringify([{ dir: "alpha" }, { dir: member }]))
+    git(ws, "commit", "-q", "--allow-empty", "-am", "members")
     repoAt(workspace, "lib", "clean-lib")
     const { results, exitCode } = await audit(workspace, [row([".mirror"]), { repo: "lib", kind: "library-cli" }])
     expect(results.map((r) => [r.repo, r.verdict])).toEqual([["ws/alpha", "error"], ["lib", "pass"]])
-    expect(results[0]!.reason).toContain("workspace member beta has no local git checkout")
+    expect(results[0]!.reason).toContain(`workspace member ${member} has no local git checkout`)
     expect(exitCode).toBe(1)
   })
 

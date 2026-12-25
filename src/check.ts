@@ -458,7 +458,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
     if (health && busy !== undefined && chosen !== "library-cli" && !commands.desktop) {
       return result("port-busy", `${health.url} already answers (HTTP ${busy}); not started, because something else serves it`)
     }
-    if (health && healthUrl && chosen === "app" && !commands.desktop && (yield* portHeld(healthUrl))) {
+    if (health && healthUrl && chosen !== "library-cli" && !commands.desktop && (yield* portHeld(healthUrl))) {
       return result("port-busy", `the host and port of ${health.url} are held by another listener; not started, because something else serves it`)
     }
 

@@ -30,7 +30,7 @@ Git commands that the check starts get the same empty environment, with fsmonito
 
 Safety rules:
 
-- If an app's health URL already answers, the result is `port-busy` and the app is not started.
+- If the health URL of an app or a central service already answers, or another listener holds its host and port, the result is `port-busy` and nothing is started. `port-busy` is not a pass: the exit code is `3`, and the weekly sweep lists the row as not checked.
 - Each command runs in its own process group. The check kills that group at the end, and nothing else.
 - The check never prints environment values.
 

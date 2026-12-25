@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { skippedResult } from "../src/check.ts"
-import { formatTable } from "../src/report.ts"
+import { exitCodeFor, formatTable } from "../src/report.ts"
 import { decideAction, issueBody, type SweepRow } from "../src/sweep.ts"
 
 const SWEEP = join(import.meta.dir, "..", "scripts", "sweep.ts")
@@ -34,6 +34,17 @@ const repoAt = (workspace: string, rel: string, fixture: string, edit?: (dir: st
   return dir
 }
 
+/** A PATH where git is killed at each call that has an argument like `pattern`, or where there is no git when it is undefined. */
+const brokenGit = (workspace: string, pattern: string | undefined) => {
+  const bin = join(workspace, "bin")
+  mkdirSync(bin)
+  // The check puts the newest Node's dir first, so this dir needs one to stay before /usr/bin.
+  writeFileSync(join(bin, "node"), "#!/bin/sh\necho v99.0.0\n", { mode: 0o755 })
+  if (pattern === undefined) return bin
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nfor a in "$@"; do case "$a" in ${pattern}) kill -KILL $$;; esac; done\nexec /usr/bin/git "$@"\n`, { mode: 0o755 })
+  return `${bin}:/usr/bin:/bin`
+}
+
 interface Row {
   readonly repo: string
   readonly kind: string | null
@@ -43,10 +54,11 @@ interface Row {
 }
 
 /** Write repos.json in `workspace` and run the audit over it. */
-const audit = async (workspace: string, rows: ReadonlyArray<unknown>, ...extra: Array<string>) => {
+const audit = (workspace: string, rows: ReadonlyArray<unknown>, ...extra: Array<string>) => auditWith(process.env, workspace, rows, ...extra)
+const auditWith = async (env: Record<string, string | undefined>, workspace: string, rows: ReadonlyArray<unknown>, ...extra: Array<string>) => {
   const file = join(workspace, "repos.json")
   writeFileSync(file, JSON.stringify({ rows }))
-  const child = Bun.spawn(["bun", CLI, "--audit", file, "--workspace", workspace, "--json", ...extra], { cwd: WORK, stdout: "pipe", stderr: "pipe" })
+  const child = Bun.spawn([process.execPath, CLI, "--audit", file, "--workspace", workspace, "--json", ...extra], { cwd: WORK, env, stdout: "pipe", stderr: "pipe" })
   const [stdout, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited])
   return { exitCode, results: (JSON.parse(stdout) as { results: ReadonlyArray<Row> }).results }
 }
@@ -147,6 +159,56 @@ test.concurrent("a row whose platforms leave out this platform is skipped with t
   expect(exitCode).toBe(0)
 })
 
+test.concurrent.each([
+  ["is killed while it reads the default branch", "'origin/HEAD^{commit}'", "library-cli"],
+  ["is killed while it looks for zero-key.json", "*:./zero-key.json", "no-code"],
+  ["cannot start", undefined, "library-cli"],
+  ["cannot start for a no-code row", undefined, "no-code"]
+])("when git %s, the row is an error, not a check of another commit, and the other rows are kept", async (_name, pattern, kind) => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  const lib = repoAt(workspace, "lib", "clean-lib")
+  // origin/main is an old commit that passes. origin/HEAD names a newer one that fails.
+  git(lib, "update-ref", "refs/remotes/origin/main", "HEAD")
+  writeFileSync(join(lib, "add.ts"), "export const add = (a: number, b: number): number => a - b\n")
+  git(lib, "commit", "-q", "-am", "break")
+  git(lib, "update-ref", "refs/remotes/origin/dev", "HEAD")
+  git(lib, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev")
+  rmSync(join(lib, "zero-key.json"))
+  const env = { HOME: mkdtempSync(join(WORK, "home-")), PATH: brokenGit(workspace, pattern) }
+  const { results, exitCode } = await auditWith(env, workspace, [{ repo: "lib", kind }, { repo: "x", exception: { reason: "x" } }], "--ref", "origin-default")
+  expect(results.map((r) => [r.repo, r.verdict])).toEqual([["lib", "error"], ["x", "skipped"]])
+  expect(results[0]!.reason).toContain("git")
+  expect(exitCode).toBe(1)
+})
+
+test.concurrent("a row whose commands leave a read-only folder keeps its verdict, a note names the folder left behind, and the other rows still run", async () => {
+  const workspace = mkdtempSync(join(WORK, "ws-"))
+  const outside = mkdtempSync(join(WORK, "outside-"))
+  writeFileSync(join(outside, "kept"), "")
+  const noConfig = (dir: string) => rmSync(join(dir, "zero-key.json"))
+  const leave = (exit: number) => `ln -s '${outside}' "$HOME/link"; mkdir -p "$HOME/ro/x" && chmod 555 "$HOME/ro"; exit ${exit}`
+  for (const name of ["good", "bad", "lib"]) repoAt(workspace, name, "clean-lib", noConfig)
+  const { results } = await audit(workspace, [
+    { repo: "good", kind: "library-cli", config: { install: ["true"], test: [leave(0)] } },
+    { repo: "bad", kind: "library-cli", config: { install: ["true"], test: [leave(1)] } },
+    { repo: "lib", kind: "library-cli" }
+  ])
+  const roots = results.map((r) => r.notes.map((note) => /^the temp folder (\S+) was not removed/.exec(note)?.[1]).find(Boolean))
+  try {
+    expect(results.map((r) => [r.repo, r.verdict])).toEqual([["good", "pass"], ["bad", "fail"], ["lib", "pass"]])
+    expect(roots.map((root) => root !== undefined)).toEqual([true, true, false])
+    // Only what could not be removed is left: the copy of the repo is gone, and nothing outside was touched.
+    for (const root of roots.slice(0, 2)) expect([existsSync(join(root!, "home", "ro", "x")), existsSync(join(root!, "repo"))]).toEqual([true, false])
+    expect(existsSync(join(outside, "kept"))).toBe(true)
+  } finally {
+    for (const root of roots) {
+      if (!root) continue
+      spawnSync("chmod", ["700", join(root, "home", "ro")])
+      rmSync(root, { recursive: true })
+    }
+  }
+})
+
 describe("workspace member copy", () => {
   /**
    * A meta-workspace `ws` whose members alpha and beta are separate git repos, ignored by ws.
@@ -221,6 +283,17 @@ describe("workspace member copy", () => {
     expect(exitCode).toBe(1)
   })
 
+  test.concurrent("a file at the path of a member is an error on its row, and the other rows still run", async () => {
+    const workspace = makeWorkspace()
+    rmSync(join(workspace, "ws", "beta"), { recursive: true })
+    writeFileSync(join(workspace, "ws", "beta"), "not a checkout\n")
+    repoAt(workspace, "lib", "clean-lib")
+    const { results, exitCode } = await audit(workspace, [row([".mirror"]), { repo: "lib", kind: "library-cli" }])
+    expect(results.map((r) => [r.repo, r.verdict])).toEqual([["ws/alpha", "error"], ["lib", "pass"]])
+    expect(results[0]!.reason).toContain("workspace member beta has no local git checkout")
+    expect(exitCode).toBe(1)
+  })
+
   test.concurrent("an ignored path that the row does not declare is not in the copy", async () => {
     const { results } = await audit(makeWorkspace(), [row([])])
     expect(results[0]!.verdict).toBe("fail")
@@ -265,6 +338,12 @@ describe("sweep issue", () => {
     const green = rows.filter((r) => r.verdict !== "fail")
     expect(decideAction([...green, busy], [{ number: 7, state: "OPEN" }], "t")).toMatchObject({ _tag: "Incomplete", notChecked: [busy] })
     expect(decideAction([busy], [{ number: 3, state: "CLOSED" }], "t")._tag).toBe("Incomplete")
+  })
+
+  test("a port-busy row never counts as a pass, also beside a passing row", () => {
+    const result = (verdict: "pass" | "port-busy") => ({ ...skippedResult("x", "app", "x"), verdict })
+    expect(exitCodeFor([result("pass"), result("port-busy")])).toBe(3)
+    expect(formatTable([result("pass"), result("port-busy")])).toEndWith("1/2 passed")
   })
 
   test("with failures, the body lists not-checked rows under Not checked", () => {
@@ -434,6 +513,16 @@ describe("weekly sweep", () => {
     const row = await sweep()
     expect(row.verdict).toBe("error")
     expect(row.reason).toContain("the HEAD of origin")
+  }, 60_000)
+
+  test.concurrent("when git is killed while the sweep reads the fetched members.json, the row is an error", async () => {
+    const workspace = mkdtempSync(join(WORK, "sweep-killed-"))
+    const upstream = repoAt(workspace, "upstream", "clean-lib", (dir) => writeFileSync(join(dir, "members.json"), "[]"))
+    git(workspace, "clone", "-q", upstream, "ws")
+    const row = { repo: "ws", kind: "library-cli", workspace: { root: "ws", inputs: [] } }
+    expect((await drySweep(workspace, [row]))[0]!.verdict).toBe("pass")
+    const [killed] = await drySweep(workspace, [row], brokenGit(workspace, "*:members.json"))
+    expect(killed!.verdict).toBe("error")
   }, 60_000)
 
   test.concurrent("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {

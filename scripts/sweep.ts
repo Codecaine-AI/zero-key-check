@@ -73,11 +73,18 @@ const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<Args, UsageError>
     return { out: resolve(out), repos: resolve(repos), workspace: workspace && resolve(workspace), dryRun }
   })
 
+/** Run git in `dir` and wait for it. A git that a signal ended gave no answer, so it throws, as one that cannot start does. */
+const gitSync = (dir: string, ...args: ReadonlyArray<string>) => {
+  const run = Bun.spawnSync(["git", "-C", dir, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+  if (run.exitCode === null) throw new Error(`git ${args[0]} did not finish in ${dir}: ${run.signalCode}`)
+  return { exitCode: run.exitCode, stdout: run.stdout.toString() }
+}
+
 /** The commit of `dir`'s fetched default branch: the same ref the audit's `--ref origin-default` resolves. */
 const fetchedDefault = (dir: string): string | undefined => {
   for (const name of DEFAULT_BRANCH_REFS) {
-    const run = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--verify", "--quiet", `${name}^{commit}`], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
-    const sha = run.stdout.toString().trim()
+    const run = gitSync(dir, "rev-parse", "--verify", "--quiet", `${name}^{commit}`)
+    const sha = run.stdout.trim()
     if (run.exitCode === 0 && sha) return sha
   }
   return undefined
@@ -87,22 +94,22 @@ const fetchedDefault = (dir: string): string | undefined => {
 const fetchedMembers = (root: string): ReadonlyArray<{ readonly dir: string }> => {
   const sha = fetchedDefault(root)
   if (!sha) return []
-  const show = Bun.spawnSync(["git", "-C", root, "show", `${sha}:members.json`], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
+  const show = gitSync(root, "show", `${sha}:members.json`)
   if (show.exitCode !== 0) return []
-  const members = Schema.decodeUnknownOption(MembersFileJson)(show.stdout.toString())
+  const members = Schema.decodeUnknownOption(MembersFileJson)(show.stdout)
   return members._tag === "Some" ? members.value : []
 }
 
 /** True when `dir` is the toplevel of its own git checkout. */
 const isCheckout = (dir: string) => {
   if (!existsSync(dir)) return false
-  const run = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--show-toplevel"], { stdin: "ignore", stdout: "pipe", stderr: "ignore" })
-  return run.exitCode === 0 && run.stdout.toString().trim() === realpathSync(dir)
+  const run = gitSync(dir, "rev-parse", "--show-toplevel")
+  return run.exitCode === 0 && run.stdout.trim() === realpathSync(dir)
 }
 
 /** True when `dir` is in a git checkout that has an `origin` remote. */
 const hasOrigin = (dir: string) =>
-  existsSync(dir) && Bun.spawnSync(["git", "-C", dir, "remote", "get-url", "origin"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode === 0
+  existsSync(dir) && gitSync(dir, "remote", "get-url", "origin").exitCode === 0
 
 /** Run git in `dir` with the caller's environment. */
 const gitIn = async (dir: string, ...args: ReadonlyArray<string>) => {
@@ -147,6 +154,8 @@ const fetchOrigin = (dir: string) =>
  */
 const refreshRow = (row: AuditRow, workspace: string, fetched: Map<string, string | undefined>) =>
   Effect.gen(function*() {
+    // A no-code row can be a plain folder. It needs a fetch only when it has an origin: its fetched zero-key.json can name another kind.
+    if ((row.config?.kind ?? row.kind) === "no-code" && !hasOrigin(join(workspace, row.repo))) return undefined
     const once = (dir: string) =>
       Effect.gen(function*() {
         if (!fetched.has(dir)) fetched.set(dir, yield* fetchOrigin(dir))
@@ -163,7 +172,7 @@ const refreshRow = (row: AuditRow, workspace: string, fetched: Map<string, strin
       if (failure !== undefined) return failure
     }
     return undefined
-  })
+  }).pipe(Effect.catchDefect((cause) => Effect.succeed(`the refresh of ${row.repo} failed: ${String(cause)}`)))
 
 /** The result of a row the sweep did not audit, because its refresh failed. The same shape as a CheckResult. */
 const fetchErrorResult = (row: AuditRow, reason: string) => ({
@@ -226,8 +235,7 @@ const program = Effect.gen(function*() {
   const ranAt = new Date().toISOString()
 
   // Refresh each checkout's origin refs, once per dir. Exception and other-platform rows clone nothing; the audit reports
-  // them skipped. A no-code row can be a plain folder, so it is fetched only when it has an origin: its fetched
-  // zero-key.json can name another kind.
+  // them skipped.
   const list = yield* Effect.try({ try: () => readFileSync(args.repos, "utf8"), catch: () => new SweepError({ message: `cannot read ${args.repos}` }) }).pipe(
     Effect.flatMap((text) => Schema.decodeUnknownEffect(AuditFileJson)(text)),
     Effect.mapError((e) => e instanceof SweepError ? e : new SweepError({ message: `invalid repo list ${args.repos}: ${e.message}` }))
@@ -237,7 +245,6 @@ const program = Effect.gen(function*() {
   const fetchErrors = new Map<number, string>()
   for (const [index, row] of list.rows.entries()) {
     if (row.exception || !runsOn(row, process.platform)) continue
-    if ((row.config?.kind ?? row.kind) === "no-code" && !hasOrigin(join(workspace, row.repo))) continue
     const failure = yield* refreshRow(row, workspace, fetched)
     if (failure !== undefined) fetchErrors.set(index, failure)
   }

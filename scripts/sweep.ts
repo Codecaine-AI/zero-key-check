@@ -127,7 +127,11 @@ const fetchOrigin = (dir: string) =>
       if (remote.exitCode !== 0) return failed("git ls-remote origin", remote)
       // Origin names no default branch, such as a detached HEAD: let git guess it, else origin/HEAD stays as it is.
       await gitIn(dir, "remote", "set-head", "origin", "--auto")
-      return undefined
+      // The guess can land on an old ref that this fetch did not update, so the audit's commit must be the one origin reports.
+      const reported = /^([0-9a-f]+)\tHEAD$/m.exec(remote.stdout)?.[1]
+      return reported === undefined || reported === fetchedDefault(dir)
+        ? undefined
+        : `origin names no default branch, and the fetched default branch of ${dir} is not at the HEAD of origin (${reported.slice(0, 12)})`
     }
     // The plain fetch can fail only because the clone's one branch is gone, so the fetch by name decides.
     const named = await gitIn(dir, "fetch", "--quiet", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`)

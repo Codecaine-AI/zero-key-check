@@ -120,11 +120,6 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(await tcpState("127.0.0.1", 47814)).toBe("closed")
   }, 30_000)
 
-  test.concurrent("central-late-vendor-fail passes: with a fake key it clears startup and exits with the same code over 2 s later", async () => {
-    const run = await runCli(fixtureRepo("central-late-vendor-fail"), "--central-window-ms", "10000")
-    expect(run.json.verdict).toBe("pass")
-  }, 30_000)
-
   test.concurrent("a tracked .ENV counts as an env file: deleted from the fresh copy and refused in place", async () => {
     const repo = fixtureRepo("env-file-lib", (dir) => writeFileSync(join(dir, ".ENV"), "ZKC_FIXTURE_KEY=upper-secret-value\n"))
     const fresh = await runCli(repo)
@@ -195,7 +190,12 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.verdict).toBe("fail")
   })
 
-  // Plain, not concurrent: it compares how long two runs took, so nothing else may run beside it.
+  // Plain, not concurrent: these compare how long two runs took, so nothing else may run beside them.
+  test("central-late-vendor-fail passes: with a fake key it clears startup and exits with the same code over 2 s later", async () => {
+    const run = await runCli(fixtureRepo("central-late-vendor-fail"), "--central-window-ms", "10000")
+    expect(run.json.verdict).toBe("pass")
+  }, 30_000)
+
   test.each([
     ["bun", "bun run start-bun"],
     ["npm", "npm run start-npm"]

@@ -359,17 +359,23 @@ describe("weekly sweep", () => {
   }, 60_000)
 
   test.each([
-    ["a full clone", []],
-    ["a single-branch clone", ["--single-branch"]]
-  ])("after origin renames its default branch, it checks the new default branch: %s", async (_name, cloneArgs) => {
+    ["a full clone", [], "main"],
+    ["a single-branch clone", ["--single-branch"], "main"],
+    ["a branch name with a no-break space", ["--single-branch"], "release\u00a0stable"]
+  ])("after origin renames its default branch, each sweep checks the newest commit of the new one: %s", async (_name, cloneArgs, renamed) => {
     const workspace = mkdtempSync(join(WORK, "sweep-rename-"))
     const upstream = repoAt(workspace, "upstream", "clean-lib")
     git(upstream, "branch", "-m", "main", "master")
     git(workspace, "clone", "-q", ...cloneArgs, upstream, "lib")
-    git(upstream, "checkout", "-q", "-b", "main")
+    // The old branch stays for the first sweep, and is gone for the last one.
+    git(upstream, "checkout", "-q", "-b", renamed)
     breakAdd(upstream)
-    const results = await drySweep(workspace, [{ repo: "lib", kind: "library-cli" }])
-    expect(results.map((r) => [r.repo, r.verdict])).toEqual([["lib", "fail"]])
+    const verdict = async () => (await drySweep(workspace, [{ repo: "lib", kind: "library-cli" }]))[0]!.verdict
+    expect(await verdict()).toBe("fail")
+    git(upstream, "revert", "--no-edit", "HEAD")
+    expect(await verdict()).toBe("pass")
+    git(upstream, "branch", "-D", "master")
+    expect(await verdict()).toBe("pass")
   }, 60_000)
 
   test.concurrent("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {

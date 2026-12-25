@@ -114,6 +114,8 @@ const missingKind = (repoDir: string) =>
 /**
  * Git as the check runs it: with only PATH, the throwaway HOME and TMPDIR, no global or system
  * config, and no fsmonitor or hooks, so nothing in the repo's git config sees the caller's env.
+ * A git that could not start, or that a signal ended, gave no answer. It throws a CheckError, which checkRepo turns into
+ * an `error` result, so no lookup can read it as "not there" and go on with another commit.
  */
 const gitRunner = (env: Readonly<Record<string, string>>) => {
   const gitEnv = {
@@ -123,8 +125,11 @@ const gitRunner = (env: Readonly<Record<string, string>>) => {
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null"
   }
-  return (cwd: string, args: ReadonlyArray<string>) =>
-    spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv })
+  return (cwd: string, args: ReadonlyArray<string>) => {
+    const run = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv, maxBuffer: Infinity })
+    if (run.status === null) throw new CheckError({ reason: `git ${args[0]} did not finish in ${cwd}: ${run.error?.message ?? run.signal}` })
+    return run
+  }
 }
 
 /**
@@ -155,8 +160,11 @@ const deleteEnvEntries = (workDir: string, when: string, notes: Array<string>) =
   if (found.length > 0) notes.push(`deleted from the fresh copy${when}: ${found.join(", ")}`)
 }
 
-/** A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. */
-const tempRoot = Effect.acquireRelease(
+/**
+ * A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. A command can leave a folder in it
+ * that cannot be removed, such as a read-only one: then the rest is removed, and a note names the root. No symlink is followed.
+ */
+const tempRoot = (notes: Array<string>) => Effect.acquireRelease(
   Effect.promise(async () => {
     // A short root under /tmp: macOS caps Unix socket paths at 104 bytes, and the name avoids
     // words such as "key" that tests can match in a path.
@@ -166,7 +174,14 @@ const tempRoot = Effect.acquireRelease(
     await mkdir(join(root, "tmp"))
     return root
   }),
-  (root) => Effect.promise(() => rm(root, { recursive: true, force: true }))
+  (root) =>
+    Effect.promise(() =>
+      rm(root, { recursive: true, force: true }).catch((cause) => {
+        // It stops at the first part it cannot remove. `rm -rf` goes on, and does not follow a link at `root` either.
+        const rest = spawnSync("/bin/rm", ["-rf", "--", root], { env: {}, stdio: "ignore" })
+        if (rest.status !== 0) notes.push(`the temp folder ${root} was not removed: ${String(cause)}`)
+      })
+    )
 )
 
 const failIfNonZero = (step: StepResult, what: string) =>
@@ -314,7 +329,7 @@ const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest
     for (const member of members) {
       const source = join(wsRoot, member.dir)
       const target = join(dest, member.dir)
-      if (!existsSync(source) || git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
+      if (!existsSync(source) || !statSync(source).isDirectory() || git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
         return yield* new CheckError({ reason: `workspace member ${member.dir} has no local git checkout at ${source}` })
       }
       if (existsSync(target)) return yield* new CheckError({ reason: `workspace member ${member.dir} is tracked in the workspace repo; it must be a separate repo` })
@@ -404,7 +419,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
       return noCode()
     }
 
-    const root = yield* tempRoot
+    const root = yield* tempRoot(notes)
     const child = buildChildEnv(host, join(root, "home"), join(root, "tmp"), findNodes(host))
     notes.push(...child.notes)
     const env = child.env
@@ -573,6 +588,7 @@ export const checkRepo = (host: Host, options: CheckOptions): Effect.Effect<Chec
   return Effect.scoped(program).pipe(
     Effect.catchTag("Verdict", (v) => Effect.succeed(result(v.verdict, v.reason))),
     Effect.catchTag("CheckError", (e) => Effect.succeed(result("error", e.reason))),
-    Effect.catchTag("SpawnError", (e: SpawnError) => Effect.succeed(result("error", `cannot start \`${e.command}\`: ${String(e.cause)}`)))
+    Effect.catchTag("SpawnError", (e: SpawnError) => Effect.succeed(result("error", `cannot start \`${e.command}\`: ${String(e.cause)}`))),
+    Effect.catchDefect((defect) => defect instanceof CheckError ? Effect.succeed(result("error", defect.reason)) : Effect.die(defect))
   )
 }

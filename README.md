@@ -8,7 +8,7 @@ It answers one question: does this repo work for someone who has none of your ke
 The child process gets only these variables:
 
 - `PATH`, with the newest Node >= 20.19 first (from your PATH or `~/.nvm/versions/node`).
-- `HOME` and `TMPDIR`, both fresh temp dirs that are removed after the check.
+- `HOME` and `TMPDIR`, both fresh temp dirs that are removed after the check. If a command leaves something there that cannot be removed, the result notes the path.
 - `CI=1`.
 - `PLAYWRIGHT_BROWSERS_PATH`, `RUSTUP_HOME` and `CARGO_HOME`, set to the real toolchain dirs when they exist.
 

@@ -6,7 +6,7 @@
  * updates or closes the one GitHub issue "Zero-key sweep: failing repos". gh runs with the caller's
  * environment and auth. Only the checked repos run with the empty environment (the audit does that).
  *
- * Before the audit, it runs `git fetch --quiet origin` in each row's checkout (for a workspace row: the
+ * Before the audit, it fetches origin's default branch in each row's checkout (for a workspace row: the
  * workspace repo, then each member that the fetched members.json names), with the caller's environment, and the audit checks the fetched default branch (`--ref origin-default`).
  * It never changes, pulls or resets a local checkout. A row whose fetch fails, or whose fetched members.json
  * names a member with no local checkout, is not audited: it reports `error`.
@@ -112,26 +112,20 @@ const gitIn = async (dir: string, ...args: ReadonlyArray<string>) => {
 }
 
 /**
- * `git fetch --quiet origin` in `dir`, then point origin/HEAD at origin's default branch, which a fetch never does.
- * The reason on failure, else undefined.
+ * Fetch origin's default branch in `dir`, and point origin/HEAD at it. A plain fetch does neither for sure: it never moves
+ * origin/HEAD, and a single-branch clone fetches only the branch it was made from. The reason on failure, else undefined.
  */
 const fetchOrigin = (dir: string) =>
   Effect.promise(async () => {
-    const failed = (what: string, run: { readonly exitCode: number; readonly last: string }) =>
-      `${what} failed in ${dir} (exit ${run.exitCode})${run.last ? `: ${run.last}` : ""}`
-    const fetch = await gitIn(dir, "fetch", "--quiet", "origin")
-    if (fetch.exitCode !== 0) return failed("git fetch origin", fetch)
-    if ((await gitIn(dir, "remote", "set-head", "origin", "--auto")).exitCode === 0) return undefined
-    // A single-branch clone does not fetch a new default branch, so fetch that branch by name.
     const remote = await gitIn(dir, "ls-remote", "--symref", "origin", "HEAD")
-    if (remote.exitCode !== 0) return failed("git ls-remote origin", remote)
-    const branch = /^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(remote.stdout)?.[1]
-    // Origin names no default branch, such as a detached HEAD: origin/HEAD stays as it is.
-    if (!branch) return undefined
-    const named = await gitIn(dir, "fetch", "--quiet", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
-    if (named.exitCode !== 0) return failed(`git fetch origin ${branch}`, named)
+    const branch = /^ref: refs\/heads\/([^\t\n]+)\tHEAD$/m.exec(remote.stdout)?.[1]
+    // Origin names no default branch, such as a detached HEAD, or does not answer: the plain fetch decides.
+    const refspec = branch === undefined ? [] : [`+refs/heads/${branch}:refs/remotes/origin/${branch}`]
+    const fetch = await gitIn(dir, "fetch", "--quiet", "origin", ...refspec)
+    if (fetch.exitCode !== 0) return `git fetch origin failed in ${dir} (exit ${fetch.exitCode})${fetch.last ? `: ${fetch.last}` : ""}`
+    if (branch === undefined) return undefined
     const head = await gitIn(dir, "remote", "set-head", "origin", branch)
-    return head.exitCode === 0 ? undefined : failed(`git remote set-head origin ${branch}`, head)
+    return head.exitCode === 0 ? undefined : `git remote set-head origin ${branch} failed in ${dir} (exit ${head.exitCode}): ${head.last}`
   }).pipe(Effect.catchDefect((cause) => Effect.succeed(`git fetch origin failed in ${dir}: ${String(cause)}`)))
 
 /**

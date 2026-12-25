@@ -6,7 +6,7 @@
  * updates or closes the one GitHub issue "Zero-key sweep: failing repos". gh runs with the caller's
  * environment and auth. Only the checked repos run with the empty environment (the audit does that).
  *
- * Before the audit, it runs `git fetch --quiet origin` in each row's checkout (for a workspace row: the
+ * Before the audit, it fetches origin and its default branch in each row's checkout (for a workspace row: the
  * workspace repo, then each member that the fetched members.json names), with the caller's environment, and the audit checks the fetched default branch (`--ref origin-default`).
  * It never changes, pulls or resets a local checkout. A row whose fetch fails, or whose fetched members.json
  * names a member with no local checkout, is not audited: it reports `error`.
@@ -100,14 +100,44 @@ const isCheckout = (dir: string) => {
   return run.exitCode === 0 && run.stdout.toString().trim() === realpathSync(dir)
 }
 
-/** `git fetch --quiet origin` in `dir` with the caller's environment. The reason on failure, else undefined. */
+/** True when `dir` is in a git checkout that has an `origin` remote. */
+const hasOrigin = (dir: string) =>
+  existsSync(dir) && Bun.spawnSync(["git", "-C", dir, "remote", "get-url", "origin"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).exitCode === 0
+
+/** Run git in `dir` with the caller's environment. */
+const gitIn = async (dir: string, ...args: ReadonlyArray<string>) => {
+  const child = Bun.spawn(["git", "-C", dir, ...args], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+  const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+  return { stdout, exitCode, last: stderr.trim().split("\n").at(-1) ?? "" }
+}
+
+/**
+ * Fetch origin in `dir`, then its default branch by name, and point origin/HEAD at that branch. A plain fetch is not enough:
+ * it never moves origin/HEAD, and a single-branch clone fetches only the branch it was made from. The reason on failure, else undefined.
+ */
 const fetchOrigin = (dir: string) =>
   Effect.promise(async () => {
-    const child = Bun.spawn(["git", "-C", dir, "fetch", "--quiet", "origin"], { stdin: "ignore", stdout: "ignore", stderr: "pipe" })
-    const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited])
-    if (exitCode === 0) return undefined
-    const last = stderr.trim().split("\n").at(-1) ?? ""
-    return `git fetch origin failed in ${dir} (exit ${exitCode})${last ? `: ${last}` : ""}`
+    const failed = (what: string, run: { readonly exitCode: number; readonly last: string }) =>
+      `${what} failed in ${dir} (exit ${run.exitCode})${run.last ? `: ${run.last}` : ""}`
+    const plain = await gitIn(dir, "fetch", "--quiet", "origin")
+    const remote = await gitIn(dir, "ls-remote", "--symref", "origin", "HEAD")
+    const branch = /^ref: refs\/heads\/([^\t\n]+)\tHEAD$/m.exec(remote.stdout)?.[1]
+    if (branch === undefined) {
+      if (plain.exitCode !== 0) return failed("git fetch origin", plain)
+      if (remote.exitCode !== 0) return failed("git ls-remote origin", remote)
+      // Origin names no default branch, such as a detached HEAD: let git guess it, else origin/HEAD stays as it is.
+      await gitIn(dir, "remote", "set-head", "origin", "--auto")
+      // The guess can land on an old ref that this fetch did not update, so the audit's commit must be the one origin reports.
+      const reported = /^([0-9a-f]+)\tHEAD$/m.exec(remote.stdout)?.[1]
+      return reported === undefined || reported === fetchedDefault(dir)
+        ? undefined
+        : `origin names no default branch, and the fetched default branch of ${dir} is not at the HEAD of origin (${reported.slice(0, 12)})`
+    }
+    // The plain fetch can fail only because the clone's one branch is gone, so the fetch by name decides.
+    const named = await gitIn(dir, "fetch", "--quiet", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`)
+    if (named.exitCode !== 0) return failed("git fetch origin", named)
+    const head = await gitIn(dir, "remote", "set-head", "origin", branch)
+    return head.exitCode === 0 ? undefined : failed(`git remote set-head origin ${branch}`, head)
   }).pipe(Effect.catchDefect((cause) => Effect.succeed(`git fetch origin failed in ${dir}: ${String(cause)}`)))
 
 /**
@@ -195,8 +225,9 @@ const program = Effect.gen(function*() {
   const args = yield* parseArgs(process.argv.slice(2))
   const ranAt = new Date().toISOString()
 
-  // Refresh each checkout's origin refs, once per dir. Exception, no-code and other-platform rows clone nothing.
-  // The audit still gets those rows and reports them skipped.
+  // Refresh each checkout's origin refs, once per dir. Exception and other-platform rows clone nothing; the audit reports
+  // them skipped. A no-code row can be a plain folder, so it is fetched only when it has an origin: its fetched
+  // zero-key.json can name another kind.
   const list = yield* Effect.try({ try: () => readFileSync(args.repos, "utf8"), catch: () => new SweepError({ message: `cannot read ${args.repos}` }) }).pipe(
     Effect.flatMap((text) => Schema.decodeUnknownEffect(AuditFileJson)(text)),
     Effect.mapError((e) => e instanceof SweepError ? e : new SweepError({ message: `invalid repo list ${args.repos}: ${e.message}` }))
@@ -205,7 +236,8 @@ const program = Effect.gen(function*() {
   const fetched = new Map<string, string | undefined>()
   const fetchErrors = new Map<number, string>()
   for (const [index, row] of list.rows.entries()) {
-    if (row.exception || (row.config?.kind ?? row.kind) === "no-code" || !runsOn(row, process.platform)) continue
+    if (row.exception || !runsOn(row, process.platform)) continue
+    if ((row.config?.kind ?? row.kind) === "no-code" && !hasOrigin(join(workspace, row.repo))) continue
     const failure = yield* refreshRow(row, workspace, fetched)
     if (failure !== undefined) fetchErrors.set(index, failure)
   }

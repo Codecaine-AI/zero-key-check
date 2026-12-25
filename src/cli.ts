@@ -166,8 +166,8 @@ const program = Effect.gen(function*() {
         ? skippedResult(row.repo, row.config?.kind ?? row.kind, `runs only on ${(row.platforms ?? []).join(", ")}`, "platform")
         : yield* checkRepo(host, {
           repoDir: join(workspace, row.repo),
-          kind: undefined,
-          fallbackKind: row.kind ?? kind,
+          kind,
+          fallbackKind: row.kind,
           rowConfig: row.config,
           workspace: row.workspace && { root: join(workspace, row.workspace.root), inputs: row.workspace.inputs ?? [] },
           inPlace: args.inPlace,

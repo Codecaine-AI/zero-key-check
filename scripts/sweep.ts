@@ -11,11 +11,16 @@
  * It never changes, pulls or resets a local checkout. A row whose fetch fails, or whose fetched members.json
  * names a member with no local checkout, is not audited: it reports `error`.
  */
-import { BunRuntime } from "@effect/platform-bun"
+import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { Cause, Console, Data, Effect, Runtime, Schema } from "effect"
+import * as Cause from "effect/Cause"
+import * as Console from "effect/Console"
+import * as Data from "effect/Data"
+import * as Effect from "effect/Effect"
+import * as Runtime from "effect/Runtime"
+import * as Schema from "effect/Schema"
 import { DEFAULT_BRANCH_REFS } from "../src/check.ts"
 import { type AuditRow, AuditFileJson, MembersFileJson, runsOn } from "../src/schema.ts"
 import { AuditOutputJson, decideAction, type ExistingIssue, ISSUE_REPO, ISSUE_TITLE } from "../src/sweep.ts"

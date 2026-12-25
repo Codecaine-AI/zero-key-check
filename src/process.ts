@@ -4,7 +4,10 @@
  */
 import { spawn } from "node:child_process"
 import { connect, createServer } from "node:net"
-import { Data, Effect, Option, type Scope } from "effect"
+import * as Data from "effect/Data"
+import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
+import type * as Scope from "effect/Scope"
 
 export class SpawnError extends Data.TaggedError("SpawnError")<{
   readonly command: string

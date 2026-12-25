@@ -52,7 +52,7 @@ const audit = async (workspace: string, rows: ReadonlyArray<unknown>, ...extra: 
 }
 
 describe("row precedence", () => {
-  test("a committed zero-key.json wins over the row config, and the row says so", async () => {
+  test.concurrent("a committed zero-key.json wins over the row config, and the row says so", async () => {
     const workspace = mkdtempSync(join(WORK, "ws-"))
     repoAt(workspace, "lib", "clean-lib")
     const { results } = await audit(workspace, [{ repo: "lib", kind: "app", config: { kind: "app", health: { url: "http://127.0.0.1:1/" } } }])
@@ -61,7 +61,7 @@ describe("row precedence", () => {
     expect(results[0]!.notes).toContain("config from the committed zero-key.json; the repos.json row config is not used")
   })
 
-  test("with no zero-key.json the row config is used, and its kind wins over the row kind", async () => {
+  test.concurrent("with no zero-key.json the row config is used, and its kind wins over the row kind", async () => {
     const workspace = mkdtempSync(join(WORK, "ws-"))
     repoAt(workspace, "lib", "clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))
     const { results } = await audit(workspace, [{ repo: "lib", kind: "app", config: { kind: "library-cli", test: ["bun test add.test.ts"] } }])
@@ -71,7 +71,7 @@ describe("row precedence", () => {
     expect(results[0]!.notes).toContain("config from the repos.json row")
   })
 
-  test("with neither zero-key.json nor a config kind, the row kind is used", async () => {
+  test.concurrent("with neither zero-key.json nor a config kind, the row kind is used", async () => {
     const workspace = mkdtempSync(join(WORK, "ws-"))
     repoAt(workspace, "lib", "key-lib", (dir) => rmSync(join(dir, "zero-key.json"), { force: true }))
     const { results, exitCode } = await audit(workspace, [{ repo: "lib", kind: "library-cli" }])
@@ -81,7 +81,7 @@ describe("row precedence", () => {
   })
 })
 
-test("an exception row is skipped with its reason, never run, and does not fail the audit", async () => {
+test.concurrent("an exception row is skipped with its reason, never run, and does not fail the audit", async () => {
   const workspace = mkdtempSync(join(WORK, "ws-"))
   repoAt(workspace, "lib", "clean-lib")
   const { results, exitCode } = await audit(workspace, [
@@ -93,7 +93,7 @@ test("an exception row is skipped with its reason, never run, and does not fail 
   expect(exitCode).toBe(0)
 })
 
-test("a vendorKeys row still runs, and its result notes the allowed keys and reason", async () => {
+test.concurrent("a vendorKeys row still runs, and its result notes the allowed keys and reason", async () => {
   const workspace = mkdtempSync(join(WORK, "ws-"))
   repoAt(workspace, "lib", "clean-lib")
   const { results } = await audit(workspace, [
@@ -103,7 +103,7 @@ test("a vendorKeys row still runs, and its result notes the allowed keys and rea
   expect(results[0]!.notes).toContain("allowed vendor keys: DEEPGRAM_API_KEY (live dictation)")
 })
 
-test("a row whose platforms leave out this platform is skipped with the reason", async () => {
+test.concurrent("a row whose platforms leave out this platform is skipped with the reason", async () => {
   const workspace = mkdtempSync(join(WORK, "ws-"))
   repoAt(workspace, "lib", "clean-lib")
   const other = process.platform === "linux" ? "darwin" : "linux"
@@ -156,7 +156,7 @@ describe("workspace member copy", () => {
     workspace: { root: "ws", inputs }
   })
 
-  test("a member runs in a fresh copy of the workspace with its committed siblings and the declared input", async () => {
+  test.concurrent("a member runs in a fresh copy of the workspace with its committed siblings and the declared input", async () => {
     const { results } = await audit(makeWorkspace(), [row([".mirror"])])
     expect(results[0]!.verdict).toBe("pass")
     expect(results[0]!.notes).toContain("uncommitted changes in member beta are not in the fresh copy")
@@ -164,7 +164,7 @@ describe("workspace member copy", () => {
     expect(results[0]!.notes).toContain("copied declared inputs from the local workspace checkout, not from git HEAD: .mirror")
   })
 
-  test("with --ref origin-default, the workspace and each member are copied at their fetched default branch", async () => {
+  test.concurrent("with --ref origin-default, the workspace and each member are copied at their fetched default branch", async () => {
     const workspace = makeWorkspace()
     const ws = join(workspace, "ws")
     // origin/main is the committed state; then beta's local HEAD moves past it with a change alpha's test rejects.
@@ -177,7 +177,7 @@ describe("workspace member copy", () => {
     expect(atOrigin.results[0]!.notes.some((n) => n.startsWith("member beta: checked origin/main at "))).toBe(true)
   })
 
-  test("a member with no local checkout is an error on its row, and the other rows still run", async () => {
+  test.concurrent("a member with no local checkout is an error on its row, and the other rows still run", async () => {
     const workspace = makeWorkspace()
     rmSync(join(workspace, "ws", "beta"), { recursive: true })
     repoAt(workspace, "lib", "clean-lib")
@@ -187,7 +187,7 @@ describe("workspace member copy", () => {
     expect(exitCode).toBe(1)
   })
 
-  test("an ignored path that the row does not declare is not in the copy", async () => {
+  test.concurrent("an ignored path that the row does not declare is not in the copy", async () => {
     const { results } = await audit(makeWorkspace(), [row([])])
     expect(results[0]!.verdict).toBe("fail")
     expect(results[0]!.reason).toContain("install")
@@ -241,7 +241,7 @@ describe("sweep issue", () => {
 })
 
 describe("weekly sweep", () => {
-  test("with only /usr/bin:/bin on PATH, it fetches each checkout, audits the fetched default branch, and reports a failed fetch as error", async () => {
+  test.concurrent("with only /usr/bin:/bin on PATH, it fetches each checkout, audits the fetched default branch, and reports a failed fetch as error", async () => {
     const workspace = mkdtempSync(join(WORK, "sweep-"))
     // origin: its first commit fails; the checkout clones it; then origin gets the fix.
     const upstream = repoAt(workspace, "upstream", "clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))
@@ -275,7 +275,7 @@ describe("weekly sweep", () => {
     expect(spawnSync("git", ["rev-parse", "HEAD"], { cwd: local, encoding: "utf8" }).stdout).toBe(localHead)
   }, 60_000)
 
-  test("--workspace with no value is a usage error, and the --dry-run after it never lets gh run", async () => {
+  test.concurrent("--workspace with no value is a usage error, and the --dry-run after it never lets gh run", async () => {
     const dir = mkdtempSync(join(WORK, "sweep-args-"))
     const list = join(dir, "list.json")
     writeFileSync(list, JSON.stringify({ rows: [] }))
@@ -295,7 +295,7 @@ describe("weekly sweep", () => {
     expect(stderr).toContain("--workspace needs a dir")
   }, 60_000)
 
-  test("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {
+  test.concurrent("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {
     const workspace = mkdtempSync(join(WORK, "sweep-platform-"))
     // No checkout exists for the row: a fetch would fail.
     const other = process.platform === "linux" ? "darwin" : "linux"
@@ -314,7 +314,7 @@ describe("weekly sweep", () => {
     expect(latest.results.map((r) => [r.repo, r.verdict, r.reason])).toEqual([["mac-only", "skipped", `platform: runs only on ${other}`]])
   }, 60_000)
 
-  test("it fetches the workspace members that the fetched members.json names, and reports a named member with no checkout as error", async () => {
+  test.concurrent("it fetches the workspace members that the fetched members.json names, and reports a named member with no checkout as error", async () => {
     const workspace = mkdtempSync(join(WORK, "sweep-ws-"))
     const up = join(workspace, "up")
     mkdirSync(up)

@@ -330,12 +330,12 @@ describe("weekly sweep", () => {
   }, 60_000)
 
   /** Run the sweep as a dry run over `rows` and give the results. */
-  const drySweep = async (workspace: string, rows: ReadonlyArray<unknown>) => {
+  const drySweep = async (workspace: string, rows: ReadonlyArray<unknown>, path = "/usr/bin:/bin") => {
     const list = join(workspace, "list.json")
     writeFileSync(list, JSON.stringify({ rows }))
     const child = Bun.spawn([process.execPath, SWEEP, "--out", join(workspace, "out"), "--repos", list, "--workspace", workspace, "--dry-run"], {
       cwd: WORK,
-      env: { PATH: "/usr/bin:/bin", HOME: mkdtempSync(join(WORK, "home-")) },
+      env: { PATH: path, HOME: mkdtempSync(join(WORK, "home-")) },
       stdout: "pipe",
       stderr: "pipe"
     })
@@ -376,6 +376,44 @@ describe("weekly sweep", () => {
     expect(await verdict()).toBe("pass")
     git(upstream, "branch", "-D", "master")
     expect(await verdict()).toBe("pass")
+  }, 60_000)
+
+  /** An upstream with a passing `release` branch as its default, and a clone of it. */
+  const releaseClone = () => {
+    const workspace = mkdtempSync(join(WORK, "sweep-release-"))
+    const upstream = repoAt(workspace, "upstream", "clean-lib")
+    git(upstream, "checkout", "-q", "-b", "release")
+    git(workspace, "clone", "-q", upstream, "lib")
+    return { workspace, upstream, rows: [{ repo: "lib", kind: "library-cli" }] }
+  }
+
+  test("with fetch.prune, a new default branch can take the old name as its folder", async () => {
+    const { workspace, upstream, rows } = releaseClone()
+    git(join(workspace, "lib"), "config", "fetch.prune", "true")
+    git(upstream, "branch", "-m", "release", "release/v2")
+    breakAdd(upstream)
+    expect((await drySweep(workspace, rows))[0]!.verdict).toBe("fail")
+  }, 60_000)
+
+  test("when origin does not say its default branch, the row is an error, not a check of old commits", async () => {
+    const { workspace, rows } = releaseClone()
+    // A git whose ls-remote fails and whose other commands work.
+    const bin = join(workspace, "bin")
+    mkdirSync(bin)
+    writeFileSync(join(bin, "git"), `#!/bin/sh\nfor a in "$@"; do [ "$a" = ls-remote ] && exit 128; done\nexec /usr/bin/git "$@"\n`, { mode: 0o755 })
+    const [row] = await drySweep(workspace, rows, `${bin}:/usr/bin:/bin`)
+    expect(row!.verdict).toBe("error")
+    expect(row!.reason).toContain("git ls-remote origin failed")
+  }, 60_000)
+
+  test("with a detached HEAD at origin, it checks the branch that HEAD is on", async () => {
+    const { workspace, upstream, rows } = releaseClone()
+    git(upstream, "checkout", "-q", "main")
+    git(join(workspace, "lib"), "remote", "set-head", "origin", "main")
+    git(upstream, "checkout", "-q", "release")
+    breakAdd(upstream)
+    git(upstream, "checkout", "-q", "--detach")
+    expect((await drySweep(workspace, rows))[0]!.verdict).toBe("fail")
   }, 60_000)
 
   test.concurrent("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {

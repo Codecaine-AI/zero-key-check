@@ -257,6 +257,29 @@ test("a listener on the health URL's host and port that never answers HTTP makes
   }
 }, 30_000)
 
+test("a listener that never answers HTTP on a central service's health port makes the row port-busy, and nothing is started", async () => {
+  const other = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: () => {} } })
+  try {
+    const started = join(WORK, "central-started")
+    const run = await runCli(fixtureRepo("central-service", (dir) => {
+      writeFileSync(join(dir, "server.ts"), readFileSync(join(dir, "server.ts"), "utf8").replaceAll("47814", String(other.port)))
+      writeFileSync(join(dir, "zero-key.json"), JSON.stringify({
+        kind: "central-service",
+        dev: [`touch ${started}; bun server.ts`],
+        health: { url: `http://127.0.0.1:${other.port}/` },
+        requiredKeys: ["DEEPGRAM_API_KEY"]
+      }))
+    }), "--central-window-ms", "3000")
+    expect(run.json.verdict).toBe("port-busy")
+    expect(run.json.reason).toContain("are held by another listener")
+    // Not a pass: the caller sees exit code 3.
+    expect(run.exitCode).toBe(3)
+    expect(existsSync(started)).toBe(false)
+  } finally {
+    other.stop(true)
+  }
+}, 30_000)
+
 /** "open" when a TCP connect to host:port is accepted within 2 s, else "closed". */
 const tcpState = (host: string, port: number) =>
   new Promise<"open" | "closed">((resolve) => {

@@ -126,7 +126,7 @@ const gitRunner = (env: Readonly<Record<string, string>>) => {
     GIT_CONFIG_GLOBAL: "/dev/null"
   }
   return (cwd: string, args: ReadonlyArray<string>) => {
-    const run = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv })
+    const run = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv, maxBuffer: Infinity })
     if (run.status === null) throw new CheckError({ reason: `git ${args[0]} did not finish in ${cwd}: ${run.error?.message ?? run.signal}` })
     return run
   }
@@ -162,7 +162,7 @@ const deleteEnvEntries = (workDir: string, when: string, notes: Array<string>) =
 
 /**
  * A throwaway root for HOME, TMPDIR, and the fresh copy. Removed when the Scope closes. A command can leave a folder in it
- * that cannot be removed, such as a read-only one: then the rest is removed, and a note names the root. `rm` follows no symlink.
+ * that cannot be removed, such as a read-only one: then the rest is removed, and a note names the root. No symlink is followed.
  */
 const tempRoot = (notes: Array<string>) => Effect.acquireRelease(
   Effect.promise(async () => {
@@ -175,11 +175,13 @@ const tempRoot = (notes: Array<string>) => Effect.acquireRelease(
     return root
   }),
   (root) =>
-    Effect.promise(async () => {
-      // One by one, so a part that cannot be removed does not keep the others.
-      await Promise.allSettled(["repo", "tmp", "home"].map((part) => rm(join(root, part), { recursive: true, force: true })))
-      await rm(root, { recursive: true, force: true }).catch((cause) => void notes.push(`the temp folder ${root} was not removed: ${String(cause)}`))
-    })
+    Effect.promise(() =>
+      rm(root, { recursive: true, force: true }).catch((cause) => {
+        // It stops at the first part it cannot remove. `rm -rf` goes on, and does not follow a link at `root` either.
+        const rest = spawnSync("/bin/rm", ["-rf", "--", root], { env: {}, stdio: "ignore" })
+        if (rest.status !== 0) notes.push(`the temp folder ${root} was not removed: ${String(cause)}`)
+      })
+    )
 )
 
 const failIfNonZero = (step: StepResult, what: string) =>
@@ -327,7 +329,7 @@ const workspaceCopy = (git: Git, repoDir: string, workspace: WorkspaceCopy, dest
     for (const member of members) {
       const source = join(wsRoot, member.dir)
       const target = join(dest, member.dir)
-      if (!statSync(source, { throwIfNoEntry: false })?.isDirectory() || git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
+      if (!existsSync(source) || !statSync(source).isDirectory() || git(source, ["rev-parse", "--show-toplevel"]).stdout.trim() !== realpathSync(source)) {
         return yield* new CheckError({ reason: `workspace member ${member.dir} has no local git checkout at ${source}` })
       }
       if (existsSync(target)) return yield* new CheckError({ reason: `workspace member ${member.dir} is tracked in the workspace repo; it must be a separate repo` })

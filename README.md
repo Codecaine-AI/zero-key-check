@@ -30,7 +30,8 @@ Git commands that the check starts get the same empty environment, with fsmonito
 
 Safety rules:
 
-- If the health URL of an app or a central service already answers, or another listener holds its host and port, the result is `port-busy` and nothing is started. `port-busy` is not a pass: the exit code is `3`, and the weekly sweep lists the row as not checked.
+- If the health URL of an app or a central service already answers, or another listener holds its host and port, the result is `port-busy` and nothing is started. `port-busy` is never a pass. An audit whose only misses are busy ports exits `3`, and one that also has a fail or an error exits `1`.
+  - Known limit: a `localhost` URL counts as held when either `127.0.0.1` or `::1` is held. So a service that binds only `127.0.0.1` is reported `port-busy` while something else holds `::1` on that port. Write the literal address in the URL to avoid this.
 - Each command runs in its own process group. The check kills that group at the end, and nothing else.
 - The check never prints environment values.
 

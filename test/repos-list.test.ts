@@ -82,7 +82,7 @@ describe("row precedence", () => {
 })
 
 describe("kind precedence in an audit", () => {
-  test("--kind on the command line wins over the row, the row config and zero-key.json", async () => {
+  test.concurrent("--kind on the command line wins over the row, the row config and zero-key.json", async () => {
     const workspace = mkdtempSync(join(WORK, "ws-"))
     repoAt(workspace, "lib", "key-lib")
     const { results } = await audit(workspace, [{ repo: "lib", kind: "library-cli", config: { kind: "library-cli" } }], "--kind", "no-code")
@@ -98,7 +98,7 @@ describe("kind precedence in an audit", () => {
     return dir
   }
 
-  test("a no-code row is checked by the zero-key.json of the fetched default branch, which the working tree lacks", async () => {
+  test.concurrent("a no-code row is checked by the zero-key.json of the fetched default branch, which the working tree lacks", async () => {
     const workspace = mkdtempSync(join(WORK, "ws-"))
     const dir = libraryAddedLater(workspace)
     git(dir, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -107,7 +107,7 @@ describe("kind precedence in an audit", () => {
     expect(results.map((r) => [r.kind, r.verdict])).toEqual([["library-cli", "fail"]])
   })
 
-  test("a no-code row is checked by the committed zero-key.json, also when the working tree deleted it", async () => {
+  test.concurrent("a no-code row is checked by the committed zero-key.json, also when the working tree deleted it", async () => {
     const workspace = mkdtempSync(join(WORK, "ws-"))
     rmSync(join(libraryAddedLater(workspace), "zero-key.json"))
     const { results } = await audit(workspace, [{ repo: "lib", kind: "no-code" }])
@@ -347,7 +347,7 @@ describe("weekly sweep", () => {
     git(dir, "commit", "-q", "-am", "break")
   }
 
-  test("it fetches a no-code row, so a zero-key.json of another kind is checked at the newest commit", async () => {
+  test.concurrent("it fetches a no-code row, so a zero-key.json of another kind is checked at the newest commit", async () => {
     const workspace = mkdtempSync(join(WORK, "sweep-nocode-"))
     const upstream = repoAt(workspace, "upstream", "clean-lib")
     git(workspace, "clone", "-q", upstream, "lib")
@@ -358,7 +358,7 @@ describe("weekly sweep", () => {
     expect(results.map((r) => [r.repo, r.kind, r.verdict])).toEqual([["lib", "library-cli", "fail"], ["docs", "no-code", "pass"]])
   }, 60_000)
 
-  test.each([
+  test.concurrent.each([
     ["a full clone", [], "main"],
     ["a single-branch clone", ["--single-branch"], "main"],
     ["a branch name with a no-break space", ["--single-branch"], "release\u00a0stable"]
@@ -387,7 +387,7 @@ describe("weekly sweep", () => {
     return { workspace, upstream, rows: [{ repo: "lib", kind: "library-cli" }] }
   }
 
-  test("with fetch.prune, a new default branch can take the old name as its folder", async () => {
+  test.concurrent("with fetch.prune, a new default branch can take the old name as its folder", async () => {
     const { workspace, upstream, rows } = releaseClone()
     git(join(workspace, "lib"), "config", "fetch.prune", "true")
     git(upstream, "branch", "-m", "release", "release/v2")
@@ -395,7 +395,7 @@ describe("weekly sweep", () => {
     expect((await drySweep(workspace, rows))[0]!.verdict).toBe("fail")
   }, 60_000)
 
-  test("when origin does not say its default branch, the row is an error, not a check of old commits", async () => {
+  test.concurrent("when origin does not say its default branch, the row is an error, not a check of old commits", async () => {
     const { workspace, rows } = releaseClone()
     // A git whose ls-remote fails and whose other commands work.
     const bin = join(workspace, "bin")
@@ -406,7 +406,7 @@ describe("weekly sweep", () => {
     expect(row!.reason).toContain("git ls-remote origin failed")
   }, 60_000)
 
-  test("with a detached HEAD at origin, it checks the branch that HEAD is on", async () => {
+  test.concurrent("with a detached HEAD at origin, it checks the branch that HEAD is on", async () => {
     const { workspace, upstream, rows } = releaseClone()
     git(upstream, "checkout", "-q", "main")
     git(join(workspace, "lib"), "remote", "set-head", "origin", "main")
@@ -414,6 +414,26 @@ describe("weekly sweep", () => {
     breakAdd(upstream)
     git(upstream, "checkout", "-q", "--detach")
     expect((await drySweep(workspace, rows))[0]!.verdict).toBe("fail")
+  }, 60_000)
+
+  test.concurrent("a detached HEAD at origin on a commit that the clone does not have is an error, not a check of an old branch", async () => {
+    const workspace = mkdtempSync(join(WORK, "sweep-detached-"))
+    const upstream = repoAt(workspace, "upstream", "clean-lib")
+    git(upstream, "branch", "release")
+    git(workspace, "clone", "-q", "--single-branch", upstream, "lib")
+    const sweep = async () => (await drySweep(workspace, [{ repo: "lib", kind: "library-cli" }]))[0]!
+    // The default branch goes to release and back, so the clone keeps an old origin/release.
+    for (const branch of ["release", "main"]) {
+      git(upstream, "checkout", "-q", branch)
+      git(upstream, "commit", "-q", "--allow-empty", "-m", `on ${branch}`)
+      expect((await sweep()).verdict).toBe("pass")
+    }
+    git(upstream, "checkout", "-q", "release")
+    breakAdd(upstream)
+    git(upstream, "checkout", "-q", "--detach")
+    const row = await sweep()
+    expect(row.verdict).toBe("error")
+    expect(row.reason).toContain("the HEAD of origin")
   }, 60_000)
 
   test.concurrent("it does not fetch a row for another platform, and the audit reports that row skipped", async () => {

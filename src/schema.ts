@@ -2,7 +2,7 @@
  * The shapes that enter from outside: `zero-key.json`, repos.json (or an audit file), `members.json`, and the `--kind` flag.
  * Each is decoded once here, and the rest of the tool trusts the decoded type.
  */
-import { Schema } from "effect"
+import * as Schema from "effect/Schema"
 
 /** What a repo is, and so which check it gets. */
 export const Kind = Schema.Literals(["app", "library-cli", "central-service", "no-code"])

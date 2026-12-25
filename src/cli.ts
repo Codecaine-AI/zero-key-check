@@ -5,11 +5,18 @@
  * The one runner. It reads the caller's environment once, through Config, and only for PATH, HOME
  * and the toolchain locations. It is the only place that prints and sets the exit code.
  */
-import { BunRuntime } from "@effect/platform-bun"
+import * as BunRuntime from "@effect/platform-bun/BunRuntime"
 import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import { Cause, Config, Console, Data, Effect, Option, Runtime, Schema } from "effect"
+import * as Cause from "effect/Cause"
+import * as Config from "effect/Config"
+import * as Console from "effect/Console"
+import * as Data from "effect/Data"
+import * as Effect from "effect/Effect"
+import * as Option from "effect/Option"
+import * as Runtime from "effect/Runtime"
+import * as Schema from "effect/Schema"
 import { checkRepo, type CheckResult, type Ref, REFS, skippedResult } from "./check.ts"
 import { bunDir, type Host } from "./env.ts"
 import { exitCodeFor, formatResult, formatTable } from "./report.ts"

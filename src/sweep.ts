@@ -2,7 +2,7 @@
  * The pure part of the weekly sweep: which rows go in the issue, the issue body, and what to do
  * with the one sweep issue. scripts/sweep.ts runs the audit and calls gh.
  */
-import { Schema } from "effect"
+import * as Schema from "effect/Schema"
 
 export const ISSUE_TITLE = "Zero-key sweep: failing repos"
 export const ISSUE_REPO = "Codecaine-AI/zero-key-check"

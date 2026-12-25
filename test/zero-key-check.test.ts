@@ -47,7 +47,7 @@ const runCli = async (...args: Array<string>) => {
 }
 
 describe("verdicts by kind, fresh-copy mode", () => {
-  test.each([
+  test.concurrent.each([
     ["clean-app", "pass", 0],
     ["key-app", "fail", 1],
     ["clean-lib", "pass", 0],
@@ -58,7 +58,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.exitCode).toBe(exitCode)
   }, 30_000)
 
-  test("leaky-env fails: the untracked .env never reaches the fresh copy", async () => {
+  test.concurrent("leaky-env fails: the untracked .env never reaches the fresh copy", async () => {
     const repo = fixtureRepo("leaky-env")
     writeFileSync(join(repo, ".env"), "OPENAI_API_KEY=fixture\n")
     const run = await runCli(repo)
@@ -66,7 +66,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.outputTail.join("\n")).toContain("OPENAI_API_KEY is missing")
   }, 30_000)
 
-  test("leaky-env in place is refused because of the untracked .env", async () => {
+  test.concurrent("leaky-env in place is refused because of the untracked .env", async () => {
     const repo = fixtureRepo("leaky-env")
     writeFileSync(join(repo, ".env"), "OPENAI_API_KEY=fixture\n")
     const run = await runCli(repo, "--in-place")
@@ -74,7 +74,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).toContain("env files in the repo: .env")
   })
 
-  test("a tracked .env is deleted from the fresh copy before install, by name and never by value", async () => {
+  test.concurrent("a tracked .env is deleted from the fresh copy before install, by name and never by value", async () => {
     const repo = fixtureRepo("env-file-lib", (dir) => writeFileSync(join(dir, ".env"), "ZKC_FIXTURE_KEY=tracked-secret-value\n"))
     const run = await runCli(repo)
     expect(run.json.verdict).toBe("fail")
@@ -82,7 +82,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.stdout).not.toContain("tracked-secret-value")
   })
 
-  test.each([
+  test.concurrent.each([
     ["a tracked .env", (dir: string) => writeFileSync(join(dir, ".env"), "ZKC_FIXTURE_KEY=x\n"), () => {}],
     ["an untracked .env symlink", () => {}, (dir: string) => {
       writeFileSync(join(WORK, "outside-secret.txt"), "ZKC_FIXTURE_KEY=x\n")
@@ -96,7 +96,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).toContain("env files in the repo: .env")
   })
 
-  test("a tracked .env under a vendored node_modules is deleted from the fresh copy and refused in place", async () => {
+  test.concurrent("a tracked .env under a vendored node_modules is deleted from the fresh copy and refused in place", async () => {
     const repo = fixtureRepo("vendor-env-lib", (dir) => {
       mkdirSync(join(dir, "vendor", "node_modules", "fixture"), { recursive: true })
       writeFileSync(join(dir, "vendor", "node_modules", "fixture", ".env"), "ZKC_FIXTURE_KEY=vendored-secret-value\n")
@@ -111,7 +111,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(inPlace.json.reason).toContain("without --in-place")
   })
 
-  test("central-service passes: it fails fast with no keys and serves with fake keys, and its server is stopped after", async () => {
+  test.concurrent("central-service passes: it fails fast with no keys and serves with fake keys, and its server is stopped after", async () => {
     const run = await runCli(fixtureRepo("central-service"), "--central-window-ms", "3000")
     expect(run.json.verdict).toBe("pass")
     expect(run.exitCode).toBe(0)
@@ -120,23 +120,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(await tcpState("127.0.0.1", 47814)).toBe("closed")
   }, 30_000)
 
-  test.each([
-    ["bun", "bun run start-bun"],
-    ["npm", "npm run start-npm"]
-  ])("central-db-error fails through %s: it fails the same way with fake keys, though its script names the key", async (_runner, start) => {
-    const repo = fixtureRepo("central-db-error", (dir) =>
-      writeFileSync(join(dir, "zero-key.json"), JSON.stringify({ kind: "central-service", dev: [start], requiredKeys: ["DEEPGRAM_API_KEY"] })))
-    const run = await runCli(repo, "--central-window-ms", "3000")
-    expect(run.json.verdict).toBe("fail")
-    expect(run.json.reason).toContain("fails the same way with fake keys")
-  })
-
-  test("central-late-vendor-fail passes: with a fake key it clears startup and exits with the same code over 2 s later", async () => {
-    const run = await runCli(fixtureRepo("central-late-vendor-fail"), "--central-window-ms", "10000")
-    expect(run.json.verdict).toBe("pass")
-  })
-
-  test("a tracked .ENV counts as an env file: deleted from the fresh copy and refused in place", async () => {
+  test.concurrent("a tracked .ENV counts as an env file: deleted from the fresh copy and refused in place", async () => {
     const repo = fixtureRepo("env-file-lib", (dir) => writeFileSync(join(dir, ".ENV"), "ZKC_FIXTURE_KEY=upper-secret-value\n"))
     const fresh = await runCli(repo)
     expect(fresh.json.verdict).toBe("fail")
@@ -147,7 +131,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(inPlace.json.reason).toContain("env files in the repo: .ENV")
   })
 
-  test.each([
+  test.concurrent.each([
     ["packages/clean-lib", "clean-lib", "pass"],
     ["packages/key-lib", "key-lib", "fail"],
     ["..tools/clean-lib", "clean-lib", "pass"]
@@ -163,7 +147,7 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).not.toContain("git clone failed")
   })
 
-  test("a subdir that is a symlink in HEAD is refused: the check never runs outside the clone", async () => {
+  test.concurrent("a subdir that is a symlink in HEAD is refused: the check never runs outside the clone", async () => {
     // HEAD holds packages/app as a symlink to a dir outside the repo. The working tree has a real dir there.
     const outside = mkdtempSync(join(WORK, "outside-"))
     cpSync(join(ROOT, "fixtures", "clean-lib"), outside, { recursive: true })
@@ -181,33 +165,50 @@ describe("verdicts by kind, fresh-copy mode", () => {
     expect(run.json.reason).toContain("not a real directory in the committed HEAD")
   })
 
-  test("central-no-failfast fails: with no keys it still runs at the end of the window", async () => {
+  test.concurrent("central-no-failfast fails: with no keys it still runs at the end of the window", async () => {
     const run = await runCli(fixtureRepo("central-no-failfast"), "--central-window-ms", "1500")
     expect(run.json.verdict).toBe("fail")
     expect(run.json.reason).toContain("must fail fast")
-  })
+  }, 30_000)
 
-  test("central-missing-required is a config error: a central service must list requiredKeys", async () => {
+  test.concurrent("central-missing-required is a config error: a central service must list requiredKeys", async () => {
     const run = await runCli(fixtureRepo("central-missing-required"))
     expect(run.json.verdict).toBe("error")
     expect(run.json.reason).toContain("requiredKeys")
   })
 
-  test("an empty test list is a config error, not a pass", async () => {
+  test.concurrent("an empty test list is a config error, not a pass", async () => {
     const run = await runCli(fixtureRepo("empty-test-lib"))
     expect(run.json.verdict).toBe("error")
     expect(run.json.reason).toContain("test")
   })
 
-  test("the kind comes from the committed zero-key.json, not an uncommitted edit", async () => {
+  test.concurrent("the kind comes from the committed zero-key.json, not an uncommitted edit", async () => {
     const repo = fixtureRepo("key-lib")
     writeFileSync(join(repo, "zero-key.json"), JSON.stringify({ kind: "no-code" }))
     const run = await runCli(repo)
     expect(run.json.verdict).toBe("fail")
   })
+
+  // Plain, not concurrent: these compare how long two runs took, so nothing else may run beside them.
+  test("central-late-vendor-fail passes: with a fake key it clears startup and exits with the same code over 2 s later", async () => {
+    const run = await runCli(fixtureRepo("central-late-vendor-fail"), "--central-window-ms", "10000")
+    expect(run.json.verdict).toBe("pass")
+  }, 30_000)
+
+  test.each([
+    ["bun", "bun run start-bun"],
+    ["npm", "npm run start-npm"]
+  ])("central-db-error fails through %s: it fails the same way with fake keys, though its script names the key", async (_runner, start) => {
+    const repo = fixtureRepo("central-db-error", (dir) =>
+      writeFileSync(join(dir, "zero-key.json"), JSON.stringify({ kind: "central-service", dev: [start], requiredKeys: ["DEEPGRAM_API_KEY"] })))
+    const run = await runCli(repo, "--central-window-ms", "3000")
+    expect(run.json.verdict).toBe("fail")
+    expect(run.json.reason).toContain("fails the same way with fake keys")
+  })
 })
 
-test("git commands the check starts never run the repo's fsmonitor hook with the caller's env", async () => {
+test.concurrent("git commands the check starts never run the repo's fsmonitor hook with the caller's env", async () => {
   const repo = fixtureRepo("fsmonitor-lib")
   git(repo, "config", "core.fsmonitor", join(repo, "monitor.sh"))
   writeFileSync(join(repo, "ok.test.ts"), "import { test } from \"bun:test\"\ntest(\"edited\", () => {})\n")
@@ -217,7 +218,7 @@ test("git commands the check starts never run the repo's fsmonitor hook with the
   expect(existsSync(saw) ? readFileSync(saw, "utf8") : "").not.toContain("ZKC_CANARY")
 })
 
-test("the child gets only the allowed env names and a fresh, empty, temp HOME that is removed after", async () => {
+test.concurrent("the child gets only the allowed env names and a fresh, empty, temp HOME that is removed after", async () => {
   const run = await runCli(fixtureRepo("env-probe"))
   expect(run.json.verdict).toBe("pass")
   const line = run.json.outputTail.find((l) => l.startsWith("ZKC_PROBE "))
@@ -231,6 +232,7 @@ test("the child gets only the allowed env names and a fresh, empty, temp HOME th
   expect(existsSync(probe.home)).toBe(false)
 })
 
+// Plain, not concurrent: these two hold port 47811, which the clean-app fixture binds.
 test("an app whose health URL already answers is reported port-busy, not started, and the other server keeps running", async () => {
   const other = Bun.serve({ hostname: "127.0.0.1", port: 47811, fetch: () => new Response("someone else") })
   try {
@@ -316,7 +318,7 @@ describe("portHeld binds the host and port of the health URL", () => {
   })
 })
 
-test("a malformed health URL fails only its row with an error, and the other rows still run", async () => {
+test.concurrent("a malformed health URL fails only its row with an error, and the other rows still run", async () => {
   const workspace = mkdtempSync(join(WORK, "workspace-"))
   cpSync(fixtureRepo("clean-app", (dir) => rmSync(join(dir, "zero-key.json"))), join(workspace, "bad-url"), { recursive: true })
   cpSync(fixtureRepo("clean-lib"), join(workspace, "lib"), { recursive: true })
@@ -327,7 +329,7 @@ test("a malformed health URL fails only its row with an error, and the other row
   expect(run.json.results![0]!.reason).toContain("not a valid http or https URL")
 })
 
-test("--ref origin-default checks out the fetched default branch of a shallow checkout", async () => {
+test.concurrent("--ref origin-default checks out the fetched default branch of a shallow checkout", async () => {
   const upstream = fixtureRepo("clean-lib", (dir) => writeFileSync(join(dir, "add.ts"), "export const add = (a: number, b: number): number => a - b\n"))
   const local = join(mkdtempSync(join(WORK, "shallow-")), "lib")
   git(WORK, "clone", "-q", "--depth", "1", pathToFileURL(upstream).href, local)
@@ -341,7 +343,7 @@ test("--ref origin-default checks out the fetched default branch of a shallow ch
   expect(run.json.verdict).toBe("pass")
 }, 60_000)
 
-test("a repo with no zero-key.json and no --kind is an error that says how to add one", async () => {
+test.concurrent("a repo with no zero-key.json and no --kind is an error that says how to add one", async () => {
   const repo = fixtureRepo("clean-lib", (dir) => rmSync(join(dir, "zero-key.json")))
   const run = await runCli(repo)
   expect(run.json.verdict).toBe("error")
@@ -349,7 +351,7 @@ test("a repo with no zero-key.json and no --kind is an error that says how to ad
   expect((await runCli(repo, "--kind", "library-cli")).json.verdict).toBe("pass")
 })
 
-test("--audit checks each row relative to the workspace and exits 1 when a row fails", async () => {
+test.concurrent("--audit checks each row relative to the workspace and exits 1 when a row fails", async () => {
   const workspace = mkdtempSync(join(WORK, "workspace-"))
   cpSync(fixtureRepo("clean-lib"), join(workspace, "codebases", "clean-lib"), { recursive: true })
   cpSync(fixtureRepo("key-lib"), join(workspace, "codebases", "key-lib"), { recursive: true })

@@ -28,7 +28,6 @@
     {"repo": "codebases/codecaine/tools/ui-hill-climb", "kind": "library-cli", "config": {"test": ["bun test ./src ./test"]}},
     {"repo": "codebases/codecaine/utilities/agent-traces", "kind": "library-cli", "config": {"test": ["bun test"]}},
     {"repo": "codebases/codecaine/general/.github", "kind": "no-code"},
-    {"repo": "codebases/codecaine/tools/open-appshot", "kind": "no-code"},
     {"repo": "codebases/lascari-ai/content/ContentCreationPipeline", "kind": "no-code"},
     {"repo": "codebases/lascari-ai/core-brand", "kind": "no-code"},
     {"repo": "codebases/lascari-ai/one-off-agents", "kind": "no-code"}

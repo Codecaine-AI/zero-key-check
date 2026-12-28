@@ -16,5 +16,6 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test --timeout 60000
+      - run: python3 -B -m unittest discover -s test
       # Dogfood: this repo checks itself through its own action (kind from zero-key.json).
       - uses: ./

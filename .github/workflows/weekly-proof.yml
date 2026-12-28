@@ -1,0 +1,55 @@
+name: Zero-key disposable issue proof
+on:
+  repository_dispatch:
+    types: [zero-key-proof-v3]
+
+permissions: {}
+
+jobs:
+  report:
+    if: >-
+      vars.ZERO_KEY_PROOF_ENABLED == 'true' &&
+      (vars.ZERO_KEY_WEEKLY_ENABLED == '' || vars.ZERO_KEY_WEEKLY_ENABLED == 'false') &&
+      github.repository == 'Codecaine-AI/zero-key-check' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event.repository.default_branch == 'main' &&
+      github.sha == github.workflow_sha &&
+      github.actor == 'lascari-fleet[bot]' &&
+      github.triggering_actor == github.actor &&
+      github.event.sender.type == 'Bot' && github.event.sender.login == github.actor &&
+      vars.ZERO_KEY_FLEET_ID != '' && github.actor_id == vars.ZERO_KEY_FLEET_ID &&
+      github.event.sender.id == github.actor_id && github.run_attempt == 1
+    environment: zero-key-proof
+    concurrency:
+      group: zero-key-weekly-reporter
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      issues: write
+      contents: write
+    steps:
+      # The protected environment supplies this pin after approval.
+      - name: Check the approved revision before checkout
+        env:
+          REVIEWED_SHA: ${{ vars.ZERO_KEY_PROOF_SHA }}
+        run: test "$GITHUB_SHA" = "$REVIEWED_SHA"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/weekly_report.py
+            /repos.json
+      - name: Verify and reconcile the proof dispatch
+        env:
+          TOKEN: ${{ github.token }}
+          FLEET_ID: ${{ vars.ZERO_KEY_FLEET_ID }}
+          WEEKLY_ENABLED: ${{ vars.ZERO_KEY_WEEKLY_ENABLED }}
+          PROOF_ENABLED: ${{ vars.ZERO_KEY_PROOF_ENABLED }}
+          REVIEWED_SHA: ${{ vars.ZERO_KEY_PROOF_SHA }}
+          PROOF_ID: ${{ vars.ZERO_KEY_PROOF_ID }}
+          PROOF_START: ${{ vars.ZERO_KEY_PROOF_START }}
+          PROOF_EXPIRES: ${{ vars.ZERO_KEY_PROOF_EXPIRES }}
+        run: python3 -I -B scripts/weekly_report.py proof

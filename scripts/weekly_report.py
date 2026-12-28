@@ -19,7 +19,10 @@ WEEKLY = "zero-key-weekly-v3"
 PROOF = "zero-key-proof-v3"
 BRANCH = "zero-key-receipts"
 FLEET = "lascari-fleet[bot]"
-ACTIONS = {"__typename": "Bot", "login": "github-actions[bot]", "databaseId": 41898282}
+# REST appends [bot] to the GraphQL login for this same account.
+ACTIONS = {"__typename": "Bot", "login": "github-actions", "databaseId": 41898282}
+REST_AUTHOR = {"type": "Bot", "login": "github-actions[bot]", "id": 41898282}
+REST_COMMITTER = {"type": "User", "login": "web-flow", "id": 19864447}
 SHA = "[a-f0-9]{40}"
 HEX = "[a-f0-9]{64}"
 ZONE = ZoneInfo("America/Chicago")
@@ -186,10 +189,8 @@ class Ledger:
         signature = commit["verification"]
         require(signature["verified"] is True and signature["reason"] == "valid")
         require(all(type(signature[k]) is str and signature[k] for k in ("signature", "payload")))
-        for user in (record["author"], record["committer"]):
-            require(
-                user["type"] == "Bot" and user["login"] == ACTIONS["login"] and user["id"] == ACTIONS["databaseId"]
-            )
+        for role, identity in (("author", REST_AUTHOR), ("committer", REST_COMMITTER)):
+            require(pack({key: record[role][key] for key in identity}) == pack(identity))
         (change,) = record["files"]
         require(change["filename"] == path and change["status"] == "added")
         raw = self.contents(path, sha, change["sha"])

@@ -144,7 +144,8 @@ Pin its numeric ID in `ZERO_KEY_FLEET_ID`. The jobs share one concurrency group.
 
 For `zero-key-weekly-v3`, the writer checks 31 ordered rows against the pinned manifest and the Chicago Monday 06:00 window.
 It reserves `claims/weekly-YYYY-MM-DD.json` and writes `receipts/weekly-YYYY-MM-DD.json` after verifying the outcome.
-An exact completed duplicate can only read. A claim without its result stops processing.
+The sender encodes `ranAt` as UTC with whole seconds and the suffix `.000Z` before hashing.
+An exact completed duplicate can only read. It stops if the receipt is no longer the branch tip. A claim without its result stops processing.
 
 For `zero-key-proof-v3`, reserve four variables **only in the protected environment**.
 Use a fresh 32-character lowercase hex `ZERO_KEY_PROOF_ID`, reviewed `ZERO_KEY_PROOF_SHA`,
@@ -154,7 +155,7 @@ It uses synthetic rows and writes only `proofs/<id>/{claim,step-1…step-5,done}
 The final file binds the issue number to five ordered pairs of commit ID and SHA-256 of the exact step file.
 
 Both jobs need an existing, protected `zero-key-receipts` branch with no other writers.
-They verify GitHub's signature status, Actions bot identity, unique file addition and exact bytes at the commit and branch.
+They check GitHub’s signature status, the Actions author, the `web-flow` committer, the unique file addition and exact bytes at the commit and branch.
 The independent observer must still verify the signing key and final history. A receipt cannot prove the job exited successfully.
 The writer stops on drift, incomplete reads, more than 100 issues or comments, or any uncertain write.
 After a proof attempt, disable the proof flag. Preserve the run and any partial issue for read-only review. Never retry or rerun.

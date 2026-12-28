@@ -22,7 +22,7 @@ REPO = "Codecaine-AI/zero-key-check"
 TITLE = "Zero-key sweep: failing repos"
 BRANCH = "zero-key-receipts"
 ACTOR = dict(login="github-actions[bot]", id=41898282, type="Bot")
-ACTIONS = {"__typename": "Bot", "login": "github-actions[bot]", "databaseId": 41898282}
+ACTIONS = {"__typename": "Bot", "login": "github-actions", "databaseId": 41898282}
 KEY = "weekly-2026-12-28"
 CLAIM, RECEIPT = f"claims/{KEY}.json", f"receipts/{KEY}.json"
 AT = "2026-12-28T12:10:00.000Z"
@@ -204,7 +204,7 @@ class GitHub:
             sha=self.tip,
             parents=[dict(sha=parent)],
             author=deepcopy(ACTOR),
-            committer=deepcopy(ACTOR),
+            committer=dict(login="web-flow", id=19864447, type="User"),
             files=[dict(filename=path, status="added", sha=blob)],
             commit=dict(
                 message=data["message"],
@@ -526,6 +526,36 @@ class WeeklyTests(unittest.TestCase):
 
 
 class ProofTests(unittest.TestCase):
+    def test_receipts_bind_actions_author_and_github_committer(self):
+        for role, change in (
+            ("committer", ACTOR),
+            ("committer", {"id": 19864447.0}),
+            ("committer", {"type": "Bot"}),
+            ("committer", {"login": "other"}),
+            ("author", {"id": 41898282.0}),
+            ("author", {"login": "web-flow", "type": "User", "id": 19864447}),
+        ):
+            with self.subTest(role=role, change=change):
+                g = GitHub()
+                g.after["commit"] = lambda response: response[role].update(change)
+                with self.assertRaises(ValueError):
+                    g.run()
+                self.assertEqual(g.writes, [PREFIX + "/claim.json"])
+
+    def test_actions_bot_logins_are_specific_to_each_api(self):
+        # The same Bot ID has different login strings on the two APIs.
+        g = GitHub()
+        g.after["commit"] = lambda response: response["author"].update(login="github-actions")
+        with self.assertRaises(ValueError):
+            g.run()
+        self.assertEqual(g.writes, [PREFIX + "/claim.json"])
+
+        g = GitHub()
+        g.after["CREATE"] = lambda _: g.issues[201]["author"].update(login="github-actions[bot]")
+        with self.assertRaises(ValueError):
+            g.run()
+        self.assertEqual(g.writes, [PREFIX + "/claim.json", "CREATE"])
+
     def test_one_new_issue_five_bound_steps_two_distinct_comments_and_no_replay(self):
         g = GitHub((42, "OPEN"), (45, "CLOSED"))
         before = deepcopy(g.issues)

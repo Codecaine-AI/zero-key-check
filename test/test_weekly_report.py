@@ -9,6 +9,7 @@ import unittest
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -114,18 +115,20 @@ class GitHub:
         self.status, self.link, self.now = {}, None, NOW
         self.lost = self.expire = None
 
-    def run(self, p=PROOF, *, mode="proof", message=None, **updates):
+    def run(self, p=PROOF, *, mode="proof", message=None, cli=False, **updates):
         self.mode = mode
         env = dict(APPROVED if mode == "proof" else ENV, **updates)
         with (
             patch.object(report.http.client, "HTTPSConnection", self.connect),
-            patch.object(report, "os", SimpleNamespace(environ={"TOKEN": ""})),
+            patch.object(report, "os", SimpleNamespace(environ=dict(env, TOKEN=""))),
             patch.object(report, "time", SimpleNamespace(time=lambda: self.now)),
         ):
-            report.main(mode, message or event(mode, p), env)
+            if cli:
+                return report.cli(mode)
+            return report.main(mode, message or event(mode, p), env)
 
     def weekly(self, p, **updates):
-        self.run(p, mode="weekly", **updates)
+        return self.run(p, mode="weekly", **updates)
 
     def connect(self, hostname, timeout):
         assert hostname == "api.github.com" and timeout == 12
@@ -389,6 +392,85 @@ class DispatchTests(unittest.TestCase):
             self.assertFalse(g.calls)
 
 
+class WitnessTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.event = Path(tmp.name) / "event.json"
+        self.output = Path(tmp.name) / "output"
+
+    def dispatch(self, g, mode, **updates):
+        self.event.write_bytes(pack(event(mode, PROOF if mode == "proof" else payload("fail"))))
+        self.output.write_bytes(b"")
+        g.run(mode=mode, cli=True, GITHUB_EVENT_PATH=str(self.event), GITHUB_OUTPUT=str(self.output), **updates)
+
+    def test_cli_exports_only_the_new_receipt_or_done_commit(self):
+        for mode, final in (("weekly", RECEIPT), ("proof", PREFIX + "/done.json")):
+            g = GitHub()
+            self.dispatch(g, mode)
+            self.assertEqual(g.tip, g.history[final][0]["sha"])
+            self.assertEqual(self.output.read_bytes(), f"receipt_sha={g.tip}\n".encode())
+            writes = list(g.writes)
+            if mode == "weekly":
+                self.dispatch(g, mode)
+            else:
+                with self.assertRaises(ValueError):
+                    self.dispatch(g, mode)
+            self.assertEqual(g.writes, writes)
+            self.assertEqual(self.output.read_bytes(), b"")
+
+    def test_library_never_exports_an_output(self):
+        for mode in ("weekly", "proof"):
+            g = GitHub()
+            p = PROOF if mode == "proof" else payload()
+            self.assertEqual(g.run(p, mode=mode, GITHUB_OUTPUT=str(self.output)), g.tip)
+            self.assertFalse(self.output.exists())
+
+    def test_no_output_after_uncertain_write_drift_or_failed_guard(self):
+        for mode, final in (("weekly", RECEIPT), ("proof", PREFIX + "/done.json")):
+            for fault in ("lost", "drift", "rerun"):
+                with self.subTest(mode=mode, fault=fault):
+                    g = GitHub()
+                    if fault == "lost":
+                        g.lost = final
+                    if fault == "drift":
+                        if mode == "proof":
+                            g.after[final] = lambda _: g.history[PREFIX + "/step-1.json"].clear()
+                        else:
+                            g.after[final] = lambda _: setattr(g, "tip", "f" * 40)
+                    with self.assertRaises(ERRORS):
+                        self.dispatch(g, mode, GITHUB_RUN_ATTEMPT="2" if fault == "rerun" else "1")
+                    self.assertEqual(g.writes[-1:], [] if fault == "rerun" else [final])
+                    self.assertEqual(self.output.read_bytes(), b"")
+
+    def test_final_clock_check_precedes_output(self):
+        for mode in ("weekly", "proof"):
+            g = GitHub()
+            write = getattr(report, mode)
+
+            def expire(*args):
+                tip = write(*args)
+                g.now = NOW + 900
+                return tip
+
+            with patch.object(report, mode, expire), self.assertRaises(ValueError):
+                self.dispatch(g, mode)
+            self.assertEqual(self.output.read_bytes(), b"")
+
+    def test_missing_output_path_stops_before_any_request(self):
+        g = GitHub()
+        self.event.write_bytes(pack(event("proof", PROOF)))
+        with self.assertRaises(KeyError):
+            g.run(cli=True, GITHUB_EVENT_PATH=str(self.event))
+        self.assertFalse(g.calls)
+
+    def test_cli_rejects_malformed_output(self):
+        for bad in ("", SHA.upper(), SHA[:-1], SHA + "0", "g" * 40, SHA + "\n", SHA + "\nx=y"):
+            with patch.object(report, "main", return_value=bad), self.assertRaises(ValueError):
+                self.dispatch(GitHub(), "weekly")
+            self.assertEqual(self.output.read_bytes(), b"")
+
+
 class WeeklyTests(unittest.TestCase):
     def test_exact_receipts_and_read_only_duplicate(self):
         for rows, actions in [
@@ -401,7 +483,7 @@ class WeeklyTests(unittest.TestCase):
                 g = GitHub(*existing)
                 g.issues[150] = issue(150, "OPEN", PROOF_TITLE)
                 p, action = payload(*rows), actions[i]
-                g.weekly(p)
+                self.assertEqual(g.weekly(p), g.history[RECEIPT][0]["sha"])
                 n = [201 if action == "Create" else None, 42, 92][i]
                 state = (
                     "OPEN"
@@ -413,7 +495,7 @@ class WeeklyTests(unittest.TestCase):
                 )
                 self.assertEqual(set(g.files), {CLAIM, RECEIPT})
                 writes = list(g.writes)
-                g.weekly(p)
+                self.assertIsNone(g.weekly(p))
                 self.assertEqual(g.writes, writes)
                 self.assertEqual(g.issues[150], issue(150, "OPEN", PROOF_TITLE))
 
@@ -435,7 +517,7 @@ class WeeklyTests(unittest.TestCase):
             self.assertEqual(first[-1], lost)
             g.lost = None
             if lost == RECEIPT:
-                g.weekly(p)
+                self.assertIsNone(g.weekly(p))
             else:
                 with self.assertRaises(ERRORS):
                     g.weekly(p)
@@ -559,7 +641,7 @@ class ProofTests(unittest.TestCase):
     def test_one_new_issue_five_bound_steps_two_distinct_comments_and_no_replay(self):
         g = GitHub((42, "OPEN"), (45, "CLOSED"))
         before = deepcopy(g.issues)
-        g.run()
+        self.assertEqual(g.run(), g.history[PREFIX + "/done.json"][0]["sha"])
         x = g.issues[201]
         self.assertEqual((x["title"], x["state"]), (PROOF_TITLE, "CLOSED"))
         self.assertEqual({n: g.issues[n] for n in before}, before)

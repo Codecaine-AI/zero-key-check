@@ -27,6 +27,8 @@ jobs:
     permissions:
       issues: write
       contents: write
+    outputs:
+      receipt_sha: ${{ steps.writer.outputs.receipt_sha }}
     env:
       REVIEWED_SHA: ${{ vars.ZERO_KEY_CHECKER_SHA }}
     steps:
@@ -39,9 +41,26 @@ jobs:
             /scripts/weekly_report.py
             /repos.json
       - name: Verify and reconcile the weekly dispatch
+        id: writer
         env:
           TOKEN: ${{ github.token }}
           FLEET_ID: ${{ vars.ZERO_KEY_FLEET_ID }}
           WEEKLY_ENABLED: ${{ vars.ZERO_KEY_WEEKLY_ENABLED }}
           PROOF_ENABLED: ${{ vars.ZERO_KEY_PROOF_ENABLED }}
         run: python3 -I -B scripts/weekly_report.py weekly
+
+  witness:
+    needs: report
+    if: needs.report.result == 'success' && needs.report.outputs.receipt_sha != ''
+    name: Verified receipt ${{ needs.report.outputs.receipt_sha }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Check the receipt commit ID
+        env:
+          LC_ALL: C
+          RECEIPT_SHA: ${{ needs.report.outputs.receipt_sha }}
+        shell: bash
+        run: |
+          [[ "$RECEIPT_SHA" =~ ^[0-9a-f]{40}$ ]]

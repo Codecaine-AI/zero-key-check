@@ -28,6 +28,8 @@ jobs:
     permissions:
       issues: write
       contents: write
+    outputs:
+      receipt_sha: ${{ steps.writer.outputs.receipt_sha }}
     steps:
       # The protected environment supplies this pin after approval.
       - name: Check the approved revision before checkout
@@ -43,6 +45,7 @@ jobs:
             /scripts/weekly_report.py
             /repos.json
       - name: Verify and reconcile the proof dispatch
+        id: writer
         env:
           TOKEN: ${{ github.token }}
           FLEET_ID: ${{ vars.ZERO_KEY_FLEET_ID }}
@@ -53,3 +56,19 @@ jobs:
           PROOF_START: ${{ vars.ZERO_KEY_PROOF_START }}
           PROOF_EXPIRES: ${{ vars.ZERO_KEY_PROOF_EXPIRES }}
         run: python3 -I -B scripts/weekly_report.py proof
+
+  witness:
+    needs: report
+    if: needs.report.result == 'success' && needs.report.outputs.receipt_sha != ''
+    name: Verified receipt ${{ needs.report.outputs.receipt_sha }}
+    permissions: {}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Check the receipt commit ID
+        env:
+          LC_ALL: C
+          RECEIPT_SHA: ${{ needs.report.outputs.receipt_sha }}
+        shell: bash
+        run: |
+          [[ "$RECEIPT_SHA" =~ ^[0-9a-f]{40}$ ]]

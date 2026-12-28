@@ -134,8 +134,8 @@ The sweep starts the audit with its own Bun (`process.execPath`), so it does not
 ### Dispatch reporters (disabled by default)
 
 Neither reporter starts an audit or replaces the timer. Leave both repository flags unset or `false` pending separate approval.
-Both jobs require protected `main`, the first attempt and `lascari-fleet[bot]` as sender, actor and triggering actor.
-Pin its numeric ID in `ZERO_KEY_FLEET_ID`. The jobs share one concurrency group. Enabling both blocks both.
+Both reporters require protected `main`, the first attempt and `lascari-fleet[bot]` as sender, actor and triggering actor.
+Pin its numeric ID in `ZERO_KEY_FLEET_ID`. The two `report` jobs share one concurrency group. Enabling both blocks both.
 
 | Dispatch | Required repository flag | Accepted client payload |
 |---|---|---|
@@ -154,10 +154,24 @@ and Unix seconds `ZERO_KEY_PROOF_START` and `ZERO_KEY_PROOF_EXPIRES` at most 900
 It uses synthetic rows and writes only `proofs/<id>/{claim,step-1…step-5,done}.json`.
 The final file binds the issue number to five ordered pairs of commit ID and SHA-256 of the exact step file.
 
-Both jobs need an existing, protected `zero-key-receipts` branch with no other writers.
+Both reporters need an existing, protected `zero-key-receipts` branch. Only these reviewed workflows may write to it.
 They check GitHub’s signature status, the Actions author, the `web-flow` committer, the unique file addition and exact bytes at the commit and branch.
-The independent observer must still verify the signing key and final history. A receipt cannot prove the job exited successfully.
 The writer stops on drift, incomplete reads, more than 100 issues or comments, or any uncertain write.
+Only a newly verified final commit starts a second job with no permissions or checkout. A duplicate read produces no witness.
+
+The consuming host must verify both the receipt history and GitHub Actions history independently. A claim or receipt alone cannot prove delivery.
+
+1. Check each file's history for a single signed addition. Verify its signing key, identities and exact bytes at that commit and the branch.
+   Confirm the issue outcome and the uninterrupted single-parent chain from the trusted prior tip to the current tip.
+   Weekly requires the claim followed by the receipt. Proof requires the claim, steps 1 through 5 in order and `done.json`.
+2. Verify the repository, expected workflow, `repository_dispatch` event, protected `main`, pinned revision, fleet actor ID and login, and triggering actor.
+   Require a successful first attempt of the matching run. For proof, also match the run URL in the claim.
+3. Read GitHub's [jobs API](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt) for that same run and attempt.
+   Require exactly two completed, successful jobs named `report` and `Verified receipt <sha>`.
+   Replace `<sha>` with the full 40 lowercase hex digits of the final receipt or proof commit.
+
+Branch protection and commit metadata do not guarantee exclusive push access. Unauthorized additions can disrupt delivery.
+Hold delivery on any unexpected addition, missing evidence or mismatch.
 After a proof attempt, disable the proof flag. Preserve the run and any partial issue for read-only review. Never retry or rerun.
 
 ### Weekly timer on dev-01 (systemd user units)

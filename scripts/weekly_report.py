@@ -486,7 +486,7 @@ def weekly(api, p):
     target.reconcile(ledger, p, action)
     require(ledger.read(reservation) == (sha, claim))
     target.refresh()
-    ledger.publish(result, dict(identity, number=target.number, state=target.state, action=action))
+    return ledger.publish(result, dict(identity, number=target.number, state=target.state, action=action))
 
 
 def fixture(step):
@@ -551,22 +551,34 @@ def proof(api, p, run_id, sender):
         require(ledger.tip() == ledger.head)
 
     verify_chain()
-    ledger.publish(prefix + "/done.json", dict(p, number=target.number, steps=steps))
+    tip = ledger.publish(prefix + "/done.json", dict(p, number=target.number, steps=steps))
     verify_chain()
+    return tip
 
 
 def main(mode, event, env):
     api = GitHub(*validate(mode, event, env))
     if mode == "proof":
-        proof(api, event["client_payload"], env["GITHUB_RUN_ID"], event["sender"])
+        tip = proof(api, event["client_payload"], env["GITHUB_RUN_ID"], event["sender"])
     else:
-        weekly(api, event["client_payload"])
+        tip = weekly(api, event["client_payload"])
     api.check_time()
+    return tip
+
+
+def cli(mode):
+    with open(os.environ["GITHUB_EVENT_PATH"], "rb") as stream:
+        event = json.load(stream)
+    # Check the runner's output file before any writes. A duplicate has no new tip.
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+        tip = main(mode, event, os.environ)
+        if tip is not None:
+            require(re.fullmatch(SHA, tip))
+            output.write(f"receipt_sha={tip}\n")
 
 
 if __name__ == "__main__":
     try:
-        with open(os.environ["GITHUB_EVENT_PATH"], "rb") as stream:
-            main(sys.argv[1], json.load(stream), os.environ)
+        cli(sys.argv[1])
     except Exception:
         sys.exit("Report held. Inspect the run, claim, results and issue. Do not replay.")

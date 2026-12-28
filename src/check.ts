@@ -127,7 +127,8 @@ const gitRunner = (env: Readonly<Record<string, string>>) => {
   }
   return (cwd: string, args: ReadonlyArray<string>) => {
     const run = spawnSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", env: gitEnv, maxBuffer: Infinity })
-    if (run.status === null) throw new CheckError({ reason: `git ${args[0]} did not finish in ${cwd}: ${run.error?.message ?? run.signal}` })
+    // Bun can return an undefined status for a missing executable. Node returns null.
+    if (run.error || typeof run.status !== "number") throw new CheckError({ reason: `git ${args[0]} did not finish in ${cwd}: ${run.error?.message ?? run.signal}` })
     return run
   }
 }

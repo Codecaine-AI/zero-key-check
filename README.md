@@ -131,6 +131,35 @@ The audit then runs with `--ref origin-default`: each fresh copy checks out the 
 The sweep never changes, pulls or resets a local checkout. A row whose fetch fails, or whose fetched `members.json` names a member with no local checkout, is not audited, and reports `error` with the reason.
 The sweep starts the audit with its own Bun (`process.execPath`), so it does not need `bun` on PATH.
 
+### Dispatch reporters (disabled by default)
+
+Neither reporter starts an audit or replaces the timer. Leave both repository flags unset or `false` pending separate approval.
+Both jobs require protected `main`, the first attempt and `lascari-fleet[bot]` as sender, actor and triggering actor.
+Pin its numeric ID in `ZERO_KEY_FLEET_ID`. The jobs share one concurrency group. Enabling both blocks both.
+
+| Dispatch | Required repository flag | Accepted client payload |
+|---|---|---|
+| [Weekly report](.github/workflows/weekly-report.yml) | `ZERO_KEY_WEEKLY_ENABLED` | Exactly `slot`, `ranAt`, `rawReport`, `checker`, `rows`, `expires`, `digest`. Pin the reviewed main commit as `ZERO_KEY_CHECKER_SHA` and on the sender. |
+| [One-time proof](.github/workflows/weekly-proof.yml) | `ZERO_KEY_PROOF_ENABLED` | Only `proofId` and `reviewedSha`. The protected `zero-key-proof` environment must require manual approval of that run. |
+
+For `zero-key-weekly-v3`, the writer checks 31 ordered rows against the pinned manifest and the Chicago Monday 06:00 window.
+It reserves `claims/weekly-YYYY-MM-DD.json` and writes `receipts/weekly-YYYY-MM-DD.json` after verifying the outcome.
+The sender encodes `ranAt` as UTC with whole seconds and the suffix `.000Z` before hashing.
+An exact completed duplicate can only read. It stops if the receipt is no longer the branch tip. A claim without its result stops processing.
+
+For `zero-key-proof-v3`, reserve four variables **only in the protected environment**.
+Use a fresh 32-character lowercase hex `ZERO_KEY_PROOF_ID`, reviewed `ZERO_KEY_PROOF_SHA`,
+and Unix seconds `ZERO_KEY_PROOF_START` and `ZERO_KEY_PROOF_EXPIRES` at most 900 seconds apart.
+[The shared writer](scripts/weekly_report.py) creates one new issue with a fixed proof title, edits it, closes it, reopens it and closes it again.
+It uses synthetic rows and writes only `proofs/<id>/{claim,step-1…step-5,done}.json`.
+The final file binds the issue number to five ordered pairs of commit ID and SHA-256 of the exact step file.
+
+Both jobs need an existing, protected `zero-key-receipts` branch with no other writers.
+They check GitHub’s signature status, the Actions author, the `web-flow` committer, the unique file addition and exact bytes at the commit and branch.
+The independent observer must still verify the signing key and final history. A receipt cannot prove the job exited successfully.
+The writer stops on drift, incomplete reads, more than 100 issues or comments, or any uncertain write.
+After a proof attempt, disable the proof flag. Preserve the run and any partial issue for read-only review. Never retry or rerun.
+
 ### Weekly timer on dev-01 (systemd user units)
 
 dev-01 is Linux. The lead installs these units; this repo does not install them.
@@ -236,6 +265,7 @@ Inputs: `path` (default `.`, can be a subdir such as `packages/api` in a monorep
 ```sh
 bun install
 bun test
+python3 -B -m unittest discover -s test  # offline dispatch tests, Python 3.11+
 ```
 
-The tests copy each repo under `fixtures/` to a temp dir, make it a git repo, and run the CLI on it.
+The Bun tests copy each repo under `fixtures/` to a temp dir, make it a git repo, and run the CLI on it.
